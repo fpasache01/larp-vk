@@ -1,0 +1,45 @@
+diff --git a/dxil_spirv.cpp b/dxil_spirv.cpp
+index 81a8b5d..6903a62 100644
+--- a/dxil_spirv.cpp
++++ b/dxil_spirv.cpp
+@@ -407,7 +407,9 @@ static dxil_spv_bool remap_srv(void *userdata, const dxil_spv_d3d_binding *bindi
+ 		if (is_global_heap)
+ 		{
+ 			vk_binding->buffer_binding.bindless.use_heap = DXIL_SPV_TRUE;
+-			vk_binding->buffer_binding.set = 0;
++			// larp-vk patch: split global-heap SRVs into the same type-separated bindless sets
++			// as ordinary bindless resources instead of aliasing every type at set 0 binding 0.
++			vk_binding->buffer_binding.set = kind_is_buffer(binding->kind) ? 1 : 0;
+ 			vk_binding->buffer_binding.binding = 0;
+ 		}
+ 		else if (remapper->bindless)
+@@ -469,7 +471,8 @@ static dxil_spv_bool remap_sampler(void *userdata, const dxil_spv_d3d_binding *b
+ 	if (d3d_binding_is_global_heap(*binding))
+ 	{
+ 		vk_binding->bindless.use_heap = DXIL_SPV_TRUE;
+-		vk_binding->set = 0;
++		// larp-vk patch: global-heap samplers live in the sampler bindless set.
++		vk_binding->set = 2;
+ 		vk_binding->binding = 0;
+ 	}
+ 	else if (remapper->bindless)
+@@ -508,7 +511,8 @@ static dxil_spv_bool remap_uav(void *userdata, const dxil_spv_uav_d3d_binding *b
+ 		if (binding_is_global_heap)
+ 		{
+ 			vk_binding->buffer_binding.bindless.use_heap = DXIL_SPV_TRUE;
+-			vk_binding->buffer_binding.set = 0;
++			// larp-vk patch: global-heap UAVs live in storage-image (3) or storage-texel (4).
++			vk_binding->buffer_binding.set = kind_is_buffer(binding->d3d_binding.kind) ? 4 : 3;
+ 			vk_binding->buffer_binding.binding = 0;
+ 		}
+ 		else if (remapper->bindless)
+@@ -598,7 +602,8 @@ static dxil_spv_bool remap_cbv(void *userdata, const dxil_spv_d3d_binding *bindi
+ 			if (d3d_binding_is_global_heap(*binding))
+ 			{
+ 				vk_binding->vulkan.uniform_binding.bindless.use_heap = DXIL_SPV_TRUE;
+-				vk_binding->vulkan.uniform_binding.set = 0;
++				// larp-vk patch: global-heap CBVs live in the uniform-buffer bindless set.
++				vk_binding->vulkan.uniform_binding.set = 5;
+ 				vk_binding->vulkan.uniform_binding.binding = 0;
+ 			}
+ 			else if (remapper->bindless)

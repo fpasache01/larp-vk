@@ -1,0 +1,16 @@
+[package]
+name = "larp-vk"
+description = "Native Vulkan backend foundations for a Linux compatibility layer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ash = "0.38"
+blake3.workspace = true
+ash-window = "0.13"
+raw-window-handle = "0.6"
+winit = "0.30"

@@ -1,0 +1,203 @@
+//! Shader modules, pipeline layouts, push constants, and cached pipelines.
+
+use crate::Device;
+use crate::descriptors::{BINDLESS_ROOT_PARAMETERS_BYTES, BindlessHeap};
+use anyhow::{Context, Result, anyhow};
+use ash::vk;
+use std::collections::HashMap;
+use std::io::Cursor;
+
+pub fn create_shader_module(device: &Device, spirv: &[u8]) -> Result<vk::ShaderModule> {
+    let words = ash::util::read_spv(&mut Cursor::new(spirv))
+        .with_context(|| format!("parse SPIR-V ({} bytes)", spirv.len()))?;
+    let info = vk::ShaderModuleCreateInfo::default().code(&words);
+    // SAFETY: `words` is a valid SPIR-V word slice for the duration of the call.
+    unsafe {
+        device
+            .device
+            .create_shader_module(&info, None)
+            .context("create shader module")
+    }
+}
+
+/// Owned `VkPipelineLayout` referencing descriptor-set layouts owned by the caller.
+pub struct PipelineLayout {
+    pub handle: vk::PipelineLayout,
+    pub set_layouts: Vec<vk::DescriptorSetLayout>,
+    pub push_constant_ranges: Vec<vk::PushConstantRange>,
+}
+
+impl PipelineLayout {
+    pub fn new(
+        device: &Device,
+        set_layouts: &[vk::DescriptorSetLayout],
+        push_constant_ranges: &[vk::PushConstantRange],
+    ) -> Result<Self> {
+        let info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(set_layouts)
+            .push_constant_ranges(push_constant_ranges);
+        // SAFETY: referenced layouts and ranges live through the call.
+        let handle = unsafe {
+            device
+                .device
+                .create_pipeline_layout(&info, None)
+                .context("create pipeline layout")?
+        };
+        Ok(Self {
+            handle,
+            set_layouts: set_layouts.to_vec(),
+            push_constant_ranges: push_constant_ranges.to_vec(),
+        })
+    }
+
+    pub fn bindless(
+        device: &Device,
+        heap: &BindlessHeap,
+        stages: vk::ShaderStageFlags,
+    ) -> Result<Self> {
+        let layouts = heap.layout_handles();
+        let range = vk::PushConstantRange::default()
+            .stage_flags(stages)
+            .offset(0)
+            .size(BINDLESS_ROOT_PARAMETERS_BYTES);
+        Self::new(device, &layouts, &[range])
+    }
+
+    pub fn destroy(self, device: &Device) {
+        // SAFETY: pipelines using this layout must already be destroyed.
+        unsafe {
+            device.device.destroy_pipeline_layout(self.handle, None);
+        }
+    }
+}
+
+/// Push bytes into a pipeline layout's root-constant range.
+pub fn cmd_push_constants(
+    device: &Device,
+    command: vk::CommandBuffer,
+    layout: vk::PipelineLayout,
+    stages: vk::ShaderStageFlags,
+    offset: u32,
+    data: &[u8],
+) {
+    assert_eq!(
+        data.len() % 4,
+        0,
+        "push-constant data must be 32-bit aligned"
+    );
+    // SAFETY: command buffer is recording and the layout belongs to the same device.
+    unsafe {
+        device
+            .device
+            .cmd_push_constants(command, layout, stages, offset, data);
+    }
+}
+
+/// Stable hash for pipeline-cache keys built from SPIR-V and state bytes.
+pub fn pipeline_key(parts: &[&[u8]]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Owned `VkPipelineCache` plus in-memory compute/graphics pipeline maps.
+pub struct PipelineCache {
+    pub handle: vk::PipelineCache,
+    compute: HashMap<String, vk::Pipeline>,
+    graphics: HashMap<String, vk::Pipeline>,
+}
+
+impl PipelineCache {
+    pub fn new(device: &Device) -> Result<Self> {
+        // SAFETY: valid empty pipeline-cache create info.
+        let handle = unsafe {
+            device
+                .device
+                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .context("create pipeline cache")?
+        };
+        Ok(Self {
+            handle,
+            compute: HashMap::new(),
+            graphics: HashMap::new(),
+        })
+    }
+
+    /// Returns `(pipeline, cache_hit)`.
+    pub fn get_or_create_compute(
+        &mut self,
+        device: &Device,
+        key: impl Into<String>,
+        info: vk::ComputePipelineCreateInfo<'_>,
+    ) -> Result<(vk::Pipeline, bool)> {
+        let key = key.into();
+        if let Some(&pipeline) = self.compute.get(&key) {
+            return Ok((pipeline, true));
+        }
+        // SAFETY: create info and all referenced objects live through the call.
+        let pipelines = unsafe {
+            device
+                .device
+                .create_compute_pipelines(self.handle, &[info], None)
+        }
+        .map_err(|(_, err)| anyhow!("create compute pipeline: {err:?}"))?;
+        let pipeline = pipelines[0];
+        self.compute.insert(key, pipeline);
+        Ok((pipeline, false))
+    }
+
+    /// Returns `(pipeline, cache_hit)`.
+    pub fn get_or_create_graphics(
+        &mut self,
+        device: &Device,
+        key: impl Into<String>,
+        info: vk::GraphicsPipelineCreateInfo<'_>,
+    ) -> Result<(vk::Pipeline, bool)> {
+        let key = key.into();
+        if let Some(&pipeline) = self.graphics.get(&key) {
+            return Ok((pipeline, true));
+        }
+        // SAFETY: create info and all referenced objects live through the call.
+        let pipelines = unsafe {
+            device
+                .device
+                .create_graphics_pipelines(self.handle, &[info], None)
+        }
+        .map_err(|(_, err)| anyhow!("create graphics pipeline: {err:?}"))?;
+        let pipeline = pipelines[0];
+        self.graphics.insert(key, pipeline);
+        Ok((pipeline, false))
+    }
+
+    pub fn compute_count(&self) -> usize {
+        self.compute.len()
+    }
+
+    pub fn graphics_count(&self) -> usize {
+        self.graphics.len()
+    }
+
+    pub fn has_compute(&self, key: &str) -> bool {
+        self.compute.contains_key(key)
+    }
+
+    pub fn has_graphics(&self, key: &str) -> bool {
+        self.graphics.contains_key(key)
+    }
+
+    pub fn destroy(self, device: &Device) {
+        // SAFETY: device is idle and all pipelines belong to this cache/device.
+        unsafe {
+            for pipeline in self.compute.into_values() {
+                device.device.destroy_pipeline(pipeline, None);
+            }
+            for pipeline in self.graphics.into_values() {
+                device.device.destroy_pipeline(pipeline, None);
+            }
+            device.device.destroy_pipeline_cache(self.handle, None);
+        }
+    }
+}

@@ -1,0 +1,78 @@
+# Architecture and migration notes
+
+## Goal
+
+Move a D3D12-based Linux compatibility stack to a native Vulkan backend while keeping the existing working translation/fallback path intact until the native path is ready.
+
+```text
+before:  application → compatibility layer (Wine/Proton + D3D12 translation)
+after:   application → Linux PE/HLE runtime → native Vulkan backend
+```
+
+The native path is intended to remove D3D12, vkd3d-proton, and Wine/Proton from the runtime path, not merely replace one shader translator with another.
+
+## Design principles
+
+1. **Backend-neutral seam.** GPU operations sit behind a seam so the runtime/HLE layer does not depend on Vulkan-specific details at every call site.
+2. **Validation-first bring-up.** Every new GPU feature has a focused test that runs on both AMD RADV and NVIDIA Vulkan.
+3. **Traceable frames.** The `LVKT` trace format makes captured or synthetic frames replayable offline and comparable byte-for-byte across vendors.
+4. **No assets in source control.** Proprietary binaries, shaders, textures, captures, saves, and derived oracle pixels stay outside the repository.
+5. **Incremental migration.** Phases are validated independently before the next runtime layer is replaced.
+
+## Implemented layers
+
+### Device and feature discovery
+
+`larp-vk` enumerates Vulkan instances/physical devices, reports heaps/memory types and tracked extensions, and selects GPUs by role (`amd`, `nvidia`, `cpu`, substring, or index). The headless device path enables only features present on the physical device and exposes a stable feature fingerprint for shader cache keys.
+
+### Resources and synchronization
+
+The allocator separates device-local, staging, and readback memory classes and tracks per-heap allocation totals. Image helpers create views, copy buffers/images, and calculate format sizes. `barrier.rs` maps D3D12 resource states onto Vulkan image layouts and stage/access masks using `synchronization2` barriers and a per-subresource layout tracker.
+
+### Shader bridge
+
+Cached shader entries are scanned for raw DXBC/DXIL containers. The external `dxil-spirv` compiler translates them to SPIR-V, optionally in bindless layout mode. Results are validated with `spirv-val`, cached by BLAKE3 of source + translation options + device feature fingerprint, and reflected to discover descriptor bindings, runtime arrays, and push constants.
+
+### Bindless descriptor model
+
+`dxil-spirv --bindless` output uses runtime descriptor arrays grouped by resource class. `BindlessHeap` maps those into six descriptor sets:
+
+| Set | Resource class |
+|---:|---|
+| 0 | Sampled images |
+| 1 | Uniform texel buffers |
+| 2 | Samplers |
+| 3 | Storage images |
+| 4 | Storage texel buffers |
+| 5 | Uniform buffers / CBV heap |
+
+The included `tools/dxil-spirv-bindless-global-heap.patch` updates global-heap resources (`ResourceDescriptorHeap[]`) to follow the same type-separated layout.
+
+### Pipelines and replay
+
+`PipelineCache` creates compute, raster, and task/mesh pipelines with BLAKE3 keys and tracks cache hits. `LVKT` v2 serializes embedded SPIR-V, push constants, draw/dispatch arguments, optional texture data, and pipeline kind. `vkreplay` runs these traces headlessly and can compare the RGBA output against a reference with a configurable tolerance.
+
+## Hardening and test matrix
+
+Tests cover both available Vulkan devices and skip a vendor cleanly when it is absent:
+
+- Phase 2: format table and GPU round trips (BC1/BC4/BC5/BC7, depth formats), memory budgets, compute storage-image readback
+- Phase 3: representative cached-shader translation and reflection, exact known-pattern rendering
+- Phase 4: bindless descriptors, push constants, pipeline cache, dynamic UBO offsets, indirect dispatch, texel-buffer sets 1/4, task/mesh pipeline rendering, direct/indirect/mesh `LVKT` replay
+
+The cross-vendor replay checks assert byte-identical output between AMD RADV and NVIDIA where both are present.
+
+## Next phase
+
+Phase 5 is the runtime integration layer:
+
+1. Backend-neutral GPU host seam sitting above `larp-vk`
+2. Linux PE loader/ABI/TEB/SEH and HLE module integration
+3. Full application command-stream capture into `LVKT` (or a capture adapter) for multi-pass validation
+4. Native Linux frame loop, presentation, input, and audio host interfaces
+5. Remove the compatibility-layer fallback from the default path once native parity is validated
+
+## Hardware notes
+
+- **AMD Radeon 780M (RADV PHOENIX):** integrated GPU with shared system memory; Vulkan reports a large device-local budget and host-visible device-local types. The native tests use the same code path as discrete GPUs, with memory budgets treated as shared capacity.
+- **NVIDIA GeForce RTX 4050 Laptop GPU (6 GB):** discrete GPU with 6 GB local memory; the reference compatibility profile needs conservative VRAM settings, while the native Vulkan tests run validation and replay cleanly on both cards.
