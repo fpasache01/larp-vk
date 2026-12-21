@@ -2830,7 +2830,7 @@ fn filetime_to_systemtime(filetime: u64) -> [u16; 8] {
 }
 
 fn write_systemtime(address: u64, fields: [u16; 8]) {
-    if address == 0 {
+    if !try_write_range(address, 16) {
         return;
     }
     // SAFETY: caller supplies a writable 16-byte SYSTEMTIME buffer.
@@ -2872,6 +2872,10 @@ fn global_memory_status_ex(address: u64) -> u64 {
     // MEMORYSTATUSEX is 64 bytes on x64.
     if address == 0 {
         LAST_ERROR.store(87, Ordering::Relaxed); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if !try_write_range(address, 64) {
+        LAST_ERROR.store(87, Ordering::Relaxed);
         return 0;
     }
     const GIB: u64 = 1 << 30;
@@ -2941,13 +2945,20 @@ fn current_tid() -> u32 {
 }
 
 fn hle_wait_single_object(handle: u64, timeout_ms: u32) -> u64 {
-    if let Some(object) = lookup_thread(handle) {
+    const WAIT_TIMEOUT: u64 = 0x102;
+    let result = if let Some(object) = lookup_thread(handle) {
         object.wait(timeout_ms)
     } else if let Some(sync) = lookup_sync(handle) {
         sync.wait(timeout_ms, false)
     } else {
-        0
+        0xFFFF_FFFF // WAIT_FAILED for unknown handles
+    };
+    if result == WAIT_TIMEOUT {
+        // Polling loops (e.g. thread-spawn completion gates) rely on the worker thread
+        // getting scheduled; yield so a busy guest thread cannot starve it.
+        std::thread::yield_now();
     }
+    result
 }
 
 fn hle_wait_multiple_objects(count: u64, handles: u64, wait_all: bool, timeout_ms: u32) -> u64 {
@@ -3462,7 +3473,7 @@ fn hle_vsscanf(call: &HostCall) -> u64 {
                     assigned += 1;
                 }
             }
-            'd' | 'i' | 'u' | 'x' | 'X' | 'o' => {
+            'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'p' => {
                 skip_ws(&mut input_pos);
                 let mut negative = false;
                 if input_pos < input_bytes.len()
@@ -3472,10 +3483,18 @@ fn hle_vsscanf(call: &HostCall) -> u64 {
                     input_pos += 1;
                 }
                 let radix = match conversion {
-                    'x' | 'X' => 16,
+                    'x' | 'X' | 'p' => 16,
                     'o' => 8,
                     _ => 10,
                 };
+                if radix == 16
+                    && input_pos + 2 < input_bytes.len()
+                    && input_bytes[input_pos] == b'0'
+                    && matches!(input_bytes[input_pos + 1], b'x' | b'X')
+                    && (input_bytes[input_pos + 2] as char).is_ascii_hexdigit()
+                {
+                    input_pos += 2;
+                }
                 let mut value: u64 = 0;
                 let mut digits = 0usize;
                 while input_pos < input_bytes.len() {
@@ -3497,7 +3516,7 @@ fn hle_vsscanf(call: &HostCall) -> u64 {
                     value = (value as i64).wrapping_neg() as u64;
                 }
                 if destination != 0 {
-                    let wide = long_count >= 2 || i64_modifier;
+                    let wide = long_count >= 2 || i64_modifier || conversion == 'p';
                     // SAFETY: destination points to an integer variable matching the conversion.
                     unsafe {
                         if wide {
@@ -4791,11 +4810,13 @@ pub fn install_core(registry: &mut HostRegistry) {
     }
     registry.register("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX", |_| 0);
     registry.register("d3d12_xs.dll", "D3D12XboxCreateDevice", |call| {
-        let device = d3d12_device_object();
         // The fourth argument (R9) is the `void**` out-device pointer in the Xbox create call.
-        if call.r9 != 0 {
-            write_u64(call.r9, device);
+        let out = call.r9;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
         }
+        let device = d3d12_device_object();
+        write_u64(out, device);
         0 // S_OK
     });
     registry.register(
@@ -4827,33 +4848,39 @@ pub fn install_core(registry: &mut HostRegistry) {
     // void** out)` with the out pointer in R9. Slot 36 (CreateFence-like) takes
     // `(initialValue, flags, riid, void** out)` with the out pointer as the fifth (stack) arg.
     registry.register("d3d12_xs.dll", "D3D12Device#method48", |call| {
-        if call.r9 != 0 {
-            write_u64(call.r9, new_d3d12_child());
+        let out = call.r9;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
         }
+        write_u64(out, new_d3d12_child());
         0
     });
     registry.register("d3d12_xs.dll", "D3D12Device#method36", |call| {
         // SAFETY: ABI-compliant callers pass the out pointer as the fifth (stack) argument.
         let out = unsafe { call.int_arg(4) };
-        if out != 0 {
-            write_u64(out, new_d3d12_child());
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
         }
+        write_u64(out, new_d3d12_child());
         0
     });
     // Slot 9 (CreateCommandAllocator-like): `(type, riid, void** out)` with out in R9.
     registry.register("d3d12_xs.dll", "D3D12Device#method9", |call| {
-        if call.r9 != 0 {
-            write_u64(call.r9, new_d3d12_child());
+        let out = call.r9;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
         }
+        write_u64(out, new_d3d12_child());
         0
     });
     // Slot 73 (CreateCommittedResource-like): out pointer is the sixth (stack) argument.
     registry.register("d3d12_xs.dll", "D3D12Device#method73", |call| {
         // SAFETY: ABI-compliant callers pass the out pointer as the sixth (stack) argument.
         let out = unsafe { call.int_arg(5) };
-        if out != 0 {
-            write_u64(out, new_d3d12_child());
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
         }
+        write_u64(out, new_d3d12_child());
         0
     });
     // Slot 15 is called as `(this, 0)` at bring-up and its return value scales the guest's
@@ -4875,9 +4902,11 @@ pub fn install_core(registry: &mut HostRegistry) {
     });
     // Slot 14 follows the same `(desc, riid, void** out)` creation shape as slots 9/48.
     registry.register("d3d12_xs.dll", "D3D12Device#method14", |call| {
-        if call.r9 != 0 {
-            write_u64(call.r9, new_d3d12_child());
+        let out = call.r9;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
         }
+        write_u64(out, new_d3d12_child());
         0
     });
     // Slot 20 is the guest's per-item slot allocation: the real XS side advances the
@@ -4889,10 +4918,49 @@ pub fn install_core(registry: &mut HostRegistry) {
     // Slot 25 is an allocation-info query: the guest reads a 16-byte struct from RCX and
     // checks `+8 == 0x1000` (alignment) and dword `+4 == 0`. Report a minimal 4K block.
     registry.register("d3d12_xs.dll", "D3D12Device#method25", |call| {
-        if call.rcx != 0 {
-            write_u64(call.rcx, 0x1000);
-            write_u64(call.rcx.wrapping_add(8), 0x1000);
+        if call.rcx == 0 || !try_write_range(call.rcx, 16) {
+            return 0x8000_4003; // E_POINTER
         }
+        write_u64(call.rcx, 0x1000);
+        write_u64(call.rcx.wrapping_add(8), 0x1000);
+        0
+    });
+    // Slot 39 (CreateQueryHeap): `(desc, riid, void** out)` with out in R9.
+    registry.register("d3d12_xs.dll", "D3D12Device#method39", |call| {
+        let out = call.r9;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
+        0
+    });
+    // Slot 27 (CreateCommittedResource variant): out pointer is the eighth (stack) argument.
+    registry.register("d3d12_xs.dll", "D3D12Device#method27", |call| {
+        // SAFETY: ABI-compliant callers pass the out pointer as the eighth (stack) argument.
+        let out = unsafe { call.int_arg(7) };
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
+        0
+    });
+    // Slot 8 follows the `(desc, riid, void** out)` creation shape as slots 9/48.
+    registry.register("d3d12_xs.dll", "D3D12Device#method8", |call| {
+        let out = call.r9;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
+        0
+    });
+    // Slot 74 takes `(allocationBase, pageCount, void** out)` with out in R9 (observed
+    // wrapping a freshly mapped physical-page range before slot 8 is used the same way).
+    registry.register("d3d12_xs.dll", "D3D12Device#method74", |call| {
+        let out = call.r9;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
         0
     });
     // Synthetic D3D12 child vtable: IUnknown slots plus S_OK defaults for bring-up.
