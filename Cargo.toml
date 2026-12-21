@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/larp-vk"]
+members = ["crates/larp-vk", "crates/larp-runtime"]
 resolver = "2"
 
 [workspace.package]

@@ -24,6 +24,7 @@ No proprietary binaries, shaders, textures, saves, captures, or derived assets a
 - Type-separated bindless descriptor heap (sets 0–5), push constants, dynamic offsets, indirect dispatch, and persisted driver pipeline cache
 - Task/mesh pipeline support and an `LVKT` v2 frame/command trace format with offline Vulkan replay
 - Exact cross-GPU replay verification: identical output on AMD RADV and NVIDIA Vulkan
+- Phase 5 runtime foundation (`larp-runtime`): bounds-checked PE32+ parser, Linux `mmap` loader with DIR64 relocations, per-import Win64 ABI thunks, a host-service registry with minimal core/CRT HLE stubs, and forked timeout-guarded entry probing
 
 ## Tested GPUs
 
@@ -100,6 +101,8 @@ The `larp-vk` crate is split into focused modules:
 - `vktriangle` — Wayland swapchain + dynamic-rendering triangle proof
 - `vktranslate` — offline DXIL/DXBC → SPIR-V batch translator with cache and validation
 - `vkreplay` — create/replay `LVKT` traces; compare replay output with an RGBA reference
+- `pecheck` (`larp-runtime`) — offline PE32+ header/section/import/relocation/TLS/exception inventory; optional `--map` relocation smoke test
+- `perun` (`larp-runtime`) — forked, timeout-guarded probe that maps a PE image natively and logs the first host-service calls (bring-up diagnostic only)
 
 ## Migration phases
 
@@ -110,7 +113,7 @@ The `larp-vk` crate is split into focused modules:
 | 2 — Resources, formats, barriers | complete | Allocator, BC/depth/compute tests, memory budgets, validation clean |
 | 3 — Shader bridge + reflection | complete | DXIL→SPIR-V, cache, validation, reflection, exact pattern render |
 | 4 — Descriptors, pipelines, replay | complete | Bindless heap, push constants, indirect, task/mesh, `LVKT` v2, exact oracle replay |
-| 5 — Runtime integration | next | Linux PE/ABI/TEB/SEH HLE integration and backend-neutral GPU seam |
+| 5 — Runtime integration | in progress | Linux PE loader + Win64 ABI thunks + minimal HLE core/CRT startup services verified on synthetic and local images; backend-neutral GPU seam, TLS/SEH, and full HLE modules next |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for detailed phase notes and the migration roadmap.
 
@@ -138,6 +141,10 @@ cargo test -p larp-vk --lib
 cargo test -p larp-vk --test phase2 -- --nocapture
 cargo test -p larp-vk --test phase3 -- --nocapture
 cargo test -p larp-vk --test phase4 -- --nocapture
+cargo test -p larp-runtime --test phase5 -- --nocapture
+
+# Optional: exercise the real-image parse/map path against a local PE file (not committed)
+LARP_RUNTIME_IMAGE=/path/to/app.exe cargo test -p larp-runtime local_image_inventory
 ```
 
 Enable Khronos validation with:
@@ -164,6 +171,11 @@ WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 \
 cargo run -p larp-vk --bin vkreplay -- --make-fixture /tmp/demo.lvkt
 cargo run -p larp-vk --bin vkreplay -- --trace /tmp/demo.lvkt --device amd --out /tmp/frame.ppm
 cargo run -p larp-vk --bin vkreplay -- --trace /tmp/demo.lvkt --device nvidia --out /tmp/frame-nv.ppm
+
+# Native PE inspection (offline) and entry probe (forked, timeout-guarded)
+cargo run -p larp-runtime --bin pecheck -- --image /path/to/app.exe
+cargo run -p larp-runtime --bin pecheck -- --image /path/to/app.exe --map
+cargo run -p larp-runtime --bin perun -- --image /path/to/app.exe --max-calls 40 --timeout-secs 10
 ```
 
 ### Shader translation bridge
@@ -186,6 +198,7 @@ The patch splits `ResourceDescriptorHeap[]` resources into the type-separated bi
 | `LARP_SHADER_CACHE=/path/to/cache` | Local cached-shader directory for Phase 3/4 translation tests |
 | `LARP_VK_SPIRV_CACHE=/path/to/dir` | Persistent SPIR-V cache output directory |
 | `LARP_SPIRV_VAL=/path/to/spirv-val` | Explicit `spirv-val` binary |
+| `LARP_RUNTIME_IMAGE=/path/to/app.exe` | Optional local PE image for the `phase5` parse/map test (skips when unset) |
 
 ## `LVKT` frame trace
 

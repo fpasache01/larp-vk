@@ -551,6 +551,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "larp-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+]
+
+[[package]]
 name = "larp-vk"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,12 @@
+[package]
+name = "larp-runtime"
+description = "Linux PE64 loader and x86-64 host-call foundation for a native runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libc = "0.2"

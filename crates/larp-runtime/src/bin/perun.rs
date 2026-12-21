@@ -1,0 +1,222 @@
+//! Forked, timeout-guarded probe that maps a PE32+ image and executes its entry point with
+//! fallback host thunks. Used to capture the first host-service calls without Wine/Proton.
+//!
+//! This is a bring-up diagnostic: the child process runs untrusted native code and is killed
+//! on timeout or exits on a signal/crash without affecting the parent.
+
+use anyhow::{Context, Result, anyhow, bail};
+use larp_runtime::{HostRegistry, LoadedImage};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+const ARCH_SET_GS: libc::c_ulong = 0x1001;
+
+fn usage() -> ! {
+    eprintln!("usage: perun --image <path> [--max-calls N] [--timeout-secs N]");
+    std::process::exit(2);
+}
+
+fn write_fd2(message: &str) {
+    let mut remaining = message.as_bytes();
+    while !remaining.is_empty() {
+        // SAFETY: direct write to inherited stderr; handles partial writes and EINTR poorly but
+        // the probe is a short-lived diagnostic.
+        let written = unsafe {
+            libc::write(
+                2,
+                remaining.as_ptr().cast::<libc::c_void>(),
+                remaining.len(),
+            )
+        };
+        if written <= 0 {
+            break;
+        }
+        remaining = &remaining[written as usize..];
+    }
+}
+
+fn put_u64(buffer: &mut [u8], offset: usize, value: u64) {
+    buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+/// Allocate a minimal fake TEB/PEB, point GS at the TEB, and return the leaked backing pointers.
+///
+/// Only the fields reachable by early startup code are populated. Real TEB/PEB/loader structures
+/// are a later Phase 5 deliverable.
+fn install_fake_teb_peb(image_base: u64) -> Result<(u64, u64)> {
+    let marker = 0u64;
+    let stack_probe = (&marker as *const u64 as u64) & !0xfff;
+    let stack_base = stack_probe.saturating_add(0x10_000);
+    let stack_limit = stack_base.saturating_sub(8 * 1024 * 1024);
+
+    let mut peb = vec![0u8; 0x2000].into_boxed_slice();
+    let peb_base = peb.as_mut_ptr() as u64;
+    put_u64(&mut peb, 0x10, image_base); // ImageBaseAddress
+    let peb = Box::leak(peb);
+
+    let mut teb = vec![0u8; 0x2000].into_boxed_slice();
+    let teb_base = teb.as_mut_ptr() as u64;
+    put_u64(&mut teb, 0x08, stack_base); // NtTib.StackBase
+    put_u64(&mut teb, 0x10, stack_limit); // NtTib.StackLimit
+    put_u64(&mut teb, 0x30, teb_base); // NtTib.Self
+    let pid = unsafe { libc::getpid() } as u64;
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u64;
+    put_u64(&mut teb, 0x40, pid); // ClientId.UniqueProcess
+    put_u64(&mut teb, 0x48, tid); // ClientId.UniqueThread
+    put_u64(&mut teb, 0x60, peb_base); // ProcessEnvironmentBlock
+    let _teb = Box::leak(teb);
+    let _ = peb;
+
+    // SAFETY: arch_prctl(ARCH_SET_GS) sets the current thread's GS base to the allocated TEB.
+    let rc = unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_SET_GS, teb_base) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("arch_prctl(ARCH_SET_GS) for fake TEB");
+    }
+    Ok((teb_base, peb_base))
+}
+
+fn run_child(path: &Path, max_calls: usize) -> ! {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            write_fd2(&format!("perun: read image: {error}\n"));
+            unsafe { libc::_exit(2) };
+        }
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_observer = calls.clone();
+    let mut registry = HostRegistry::new();
+    larp_runtime::hle_core::install_core(&mut registry);
+    registry.set_observer(move |call, registered, result| {
+        let index = calls_for_observer.fetch_add(1, Ordering::SeqCst) + 1;
+        let args = call.int_args4();
+        write_fd2(&format!(
+            "host-call[{index}]: {} rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x} registered={} result={:#x}\n",
+            call.key, args[0], args[1], args[2], args[3], registered, result
+        ));
+        if index >= max_calls {
+            unsafe { libc::_exit(0) };
+        }
+    });
+    let loaded = match LoadedImage::load(&bytes, &registry) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            write_fd2(&format!("perun: load image: {error:#}\n"));
+            unsafe { libc::_exit(2) };
+        }
+    };
+    let Some(entry) = loaded.entry_point() else {
+        write_fd2("perun: image has no entry point\n");
+        unsafe { libc::_exit(2) };
+    };
+    larp_runtime::hle_core::set_image_base(loaded.base());
+    if let Err(error) = install_fake_teb_peb(loaded.base()) {
+        write_fd2(&format!("perun: {error:#}\n"));
+        unsafe { libc::_exit(2) };
+    }
+    write_fd2(&format!(
+        "perun: mapped base={:#x} entry={entry:#x} imports={}\n",
+        loaded.base(),
+        loaded.imports().len()
+    ));
+    // SAFETY: diagnostic child process; isolation is provided by fork + timeout in the parent.
+    match unsafe { loaded.call_entry() } {
+        Ok(value) => {
+            write_fd2(&format!(
+                "perun: entry returned {value:#x} after {} host calls\n",
+                calls.load(Ordering::SeqCst)
+            ));
+            unsafe { libc::_exit(0) };
+        }
+        Err(error) => {
+            write_fd2(&format!("perun: entry error: {error:#}\n"));
+            unsafe { libc::_exit(1) };
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let mut image: Option<PathBuf> = None;
+    let mut max_calls = 32usize;
+    let mut timeout_secs = 10u64;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--image" => image = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
+            "--max-calls" => {
+                let raw = args.next().unwrap_or_else(|| usage());
+                max_calls = raw
+                    .parse()
+                    .with_context(|| format!("invalid max-calls {raw:?}"))?;
+            }
+            "--timeout-secs" => {
+                let raw = args.next().unwrap_or_else(|| usage());
+                timeout_secs = raw
+                    .parse()
+                    .with_context(|| format!("invalid timeout-secs {raw:?}"))?;
+            }
+            "-h" | "--help" => usage(),
+            other if image.is_none() => image = Some(PathBuf::from(other)),
+            other => bail!("unexpected argument {other:?}"),
+        }
+    }
+    let path = image.unwrap_or_else(|| usage());
+    if max_calls == 0 {
+        return Err(anyhow!("max-calls must be at least 1"));
+    }
+
+    // Flush parent output before fork to avoid duplicated buffered text in the child.
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+
+    // SAFETY: fork before spawning any threads in this single-threaded CLI process.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(std::io::Error::last_os_error()).context("fork");
+    }
+    if pid == 0 {
+        run_child(&path, max_calls);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut status = 0i32;
+    loop {
+        // SAFETY: waitpid on our child with WNOHANG.
+        let result = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if result == pid {
+            break;
+        }
+        if result < 0 {
+            return Err(std::io::Error::last_os_error()).context("waitpid");
+        }
+        if Instant::now() >= deadline {
+            // SAFETY: child still running; terminate and reap it.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+            }
+            println!("perun: timeout after {timeout_secs}s (child killed)");
+            std::process::exit(124);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    if libc::WIFEXITED(status) {
+        let code = libc::WEXITSTATUS(status);
+        println!("perun: child exited with status {code}");
+        if code != 0 {
+            std::process::exit(code);
+        }
+    } else if libc::WIFSIGNALED(status) {
+        let signal = libc::WTERMSIG(status);
+        println!("perun: child terminated by signal {signal}");
+        std::process::exit(128 + signal);
+    } else {
+        println!("perun: child ended with wait status {status:#x}");
+    }
+    Ok(())
+}
