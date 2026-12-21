@@ -64,6 +64,26 @@ impl HostCall {
     pub fn int_args4(&self) -> [u64; 4] {
         [self.rcx, self.rdx, self.r8, self.r9]
     }
+
+    /// First four floating-point arguments (XMM0..XMM3) interpreted as `f32`.
+    pub fn float_args4(&self) -> [f32; 4] {
+        let mut values = [0.0f32; 4];
+        for (index, slot) in self.xmm.iter().enumerate() {
+            values[index] = f32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
+        }
+        values
+    }
+
+    /// First four floating-point arguments (XMM0..XMM3) interpreted as `f64`.
+    pub fn double_args4(&self) -> [f64; 4] {
+        let mut values = [0.0f64; 4];
+        for (index, slot) in self.xmm.iter().enumerate() {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&slot[..8]);
+            values[index] = f64::from_le_bytes(bytes);
+        }
+        values
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -7,6 +7,7 @@ pub mod hle_core;
 pub mod host;
 pub mod loader;
 pub mod pe;
+pub mod teb;
 pub mod tls;
 pub mod win64;
 

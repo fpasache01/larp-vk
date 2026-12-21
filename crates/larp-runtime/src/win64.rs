@@ -57,6 +57,7 @@ core::arch::global_asm!(
         mov rsi, rsp
         mov edi, r10d
         call larp_win64_host_call
+        movq xmm0, rax
         mov rdi, [rsp + 0x68]
         mov rsi, [rsp + 0x70]
         ldmxcsr [rsp + 0x120]

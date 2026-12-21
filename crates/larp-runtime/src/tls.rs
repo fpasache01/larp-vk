@@ -8,6 +8,7 @@
 use crate::pe::TlsInfo;
 use crate::win64::call_win64_args;
 use anyhow::{Context, Result, ensure};
+use std::sync::{Mutex, OnceLock};
 
 /// Offset of `NT_TIB`-following `ThreadLocalStoragePointer` in the x64 TEB.
 pub const TEB_TLS_POINTER_OFFSET: usize = 0x58;
@@ -20,6 +21,65 @@ const DLL_PROCESS_ATTACH: u32 = 1;
 pub struct TlsState {
     _array: Box<[u64]>,
     _block: Box<[u8]>,
+}
+
+/// Backing storage for a non-main thread's TLS pointer array and block.
+pub struct ThreadTlsState {
+    _array: Box<[u64]>,
+    _block: Box<[u8]>,
+}
+
+#[derive(Clone)]
+struct TlsTemplate {
+    raw: Vec<u8>,
+    zero_fill: usize,
+}
+
+fn template_slot() -> &'static Mutex<Option<TlsTemplate>> {
+    static TEMPLATE: OnceLock<Mutex<Option<TlsTemplate>>> = OnceLock::new();
+    TEMPLATE.get_or_init(|| Mutex::new(None))
+}
+
+/// Initialize TLS for a newly created thread from the template captured for the loaded image.
+///
+/// Allocates a fresh TLS block and per-thread pointer array, copies the raw template, zero-fills
+/// the remainder, and writes the array pointer to `teb_base + 0x58`. Returns `Ok(None)` when the
+/// loaded image has no TLS directory. The caller must keep the returned state alive for the
+/// thread's lifetime.
+///
+/// # Safety
+/// `teb_base` must point to a writable TEB-sized buffer owned by the current thread.
+pub unsafe fn initialize_thread(teb_base: u64) -> Result<Option<ThreadTlsState>> {
+    ensure!(teb_base != 0, "TEB base cannot be null");
+    let template = template_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(template) = template else {
+        return Ok(None);
+    };
+    let block_size = template
+        .raw
+        .len()
+        .checked_add(template.zero_fill)
+        .context("thread TLS block size overflow")?;
+    ensure!(block_size != 0, "thread TLS block size is zero");
+
+    let mut block = vec![0u8; block_size].into_boxed_slice();
+    block[..template.raw.len()].copy_from_slice(&template.raw);
+    let block_ptr = block.as_mut_ptr() as u64;
+
+    let mut array = vec![0u64; MAX_TLS_MODULES].into_boxed_slice();
+    array[0] = block_ptr;
+    // SAFETY: caller supplied a writable TEB; offset 0x58 holds an 8-byte pointer.
+    unsafe {
+        ((teb_base as *mut u8).add(TEB_TLS_POINTER_OFFSET) as *mut u64)
+            .write_unaligned(array.as_ptr() as u64);
+    }
+    Ok(Some(ThreadTlsState {
+        _array: array,
+        _block: block,
+    }))
 }
 
 /// Summary of one TLS initialization.
@@ -82,6 +142,13 @@ pub unsafe fn initialize(
         unsafe {
             std::ptr::copy_nonoverlapping(raw_start as *const u8, block.as_mut_ptr(), raw_size);
         }
+    }
+    // Capture the template so threads created later by the image get their own TLS block copies.
+    if let Ok(mut slot) = template_slot().lock() {
+        *slot = Some(TlsTemplate {
+            raw: block[..raw_size].to_vec(),
+            zero_fill: zero_fill as usize,
+        });
     }
     let block_ptr = block.as_mut_ptr() as u64;
 

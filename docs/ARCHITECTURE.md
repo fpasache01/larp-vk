@@ -62,14 +62,15 @@ Release builds use whole-program LTO with a single codegen unit, matching the op
 |---|---|
 | `pe.rs` | Bounds-checked PE32+ parser: headers, sections, import descriptors, base relocations, TLS directory, exception runtime-function count |
 | `loader.rs` | Anonymous `mmap` at the preferred (or forced) base, section copy/protection, `DIR64`/`HIGHLOW` relocation, per-import RWX→RX thunk stubs, IAT patching |
-| `win64.rs` | Hand-written x86-64 trampolines bridging the Windows x64 ABI (RCX/RDX/R8/R9, shadow space, callee-saved RDI/RSI/XMM6–15, MXCSR) to the System V ABI used by Rust host handlers; entry/callback argument bridges and lazily allocated dynamic import thunks |
-| `tls.rs` | PE TLS initialization: raw template copy, zero-fill, per-module index/TEB pointer array, and `DLL_PROCESS_ATTACH` callback execution with Win64 arguments |
+| `win64.rs` | Hand-written x86-64 trampolines bridging the Windows x64 ABI (RCX/RDX/R8/R9, shadow space, floating-point returns via XMM0, callee-saved RDI/RSI/XMM6–15, MXCSR) to the System V ABI used by Rust host handlers; entry/callback argument bridges and lazily allocated dynamic import thunks |
+| `tls.rs` | PE TLS initialization: raw template copy, zero-fill, per-module index/TEB pointer array, `DLL_PROCESS_ATTACH` callback execution, and independent TLS blocks for spawned guest threads |
+| `teb.rs` | Minimal synthetic Windows x64 TEB helpers for native guest threads (`GS` base installation, self/PEB/client-id fields, current-thread queries) |
 | `host.rs` | Case-insensitive module/function host registry, fallback handler, per-call observer, bounded call-record log, and dynamic export resolution to callable Win64 thunks |
-| `hle_core.rs` | Core/CRT HLE services needed by early startup and runtime entry: virtual memory, module/loader registry, clocks/QPC, process/thread IDs, last-error, critical sections, events/mutexes/semaphores, condition variables, `_initterm`/`_initterm_e`, argc/argv, memory/string helpers, and an extensible synthetic COM interface factory |
+| `hle_core.rs` | Core/CRT HLE services: `mmap`-backed virtual memory, module/loader registry, clocks/QPC, process/thread IDs, last-error, native guest threads with per-thread TEB/TLS, event/semaphore/mutex/condition-variable/critical-section/SRW synchronization, overlapped file I/O rooted at the configurable filesystem root, `_initterm`/`_initterm_e`, argc/argv, memory/string/convert/utility/heap/ctype/math/time/stdio-format-scan helpers, and an extensible synthetic COM interface factory |
 
 Binaries: `pecheck` produces an offline image inventory (and can map/relocate without executing the entry point); `perun` runs the entry point inside a forked child with a timeout, installs a fake TEB/PEB and TLS, logs host-service calls through the real generated thunks, and dumps crash/register/stack context.
 
-Verified so far on synthetic PE fixtures (parse/rejection, registered and unresolved import calls, forced-base `DIR64` relocation, callee-saved register preservation across a host call, TLS template/zero-fill/callback setup) and against a local application image: the probe initializes TLS, completes CRT startup, resolves runtime modules and delayed exports, and enters the application host runtime's main loop (`Sleep`/`CreateThread`). Thread creation, real TEB/PEB process structures, SEH/unwind, and the remaining HLE modules are still outstanding.
+Verified so far on synthetic PE fixtures (parse/rejection, registered and unresolved import calls, forced-base `DIR64` relocation, callee-saved register preservation across a host call, floating-point return delivery through XMM0, TLS template/zero-fill/callback setup) and against a local application image: the probe initializes TLS, completes CRT startup, resolves runtime modules and delayed exports, spawns native guest threads with per-thread TEB/TLS, services semaphore/condition-variable/critical-section synchronization, opens and parses archive-backed data through positioned/overlapped reads, runs CRT string/convert/utility/math/heap services, and reaches the graphics API device-creation boundary (`D3D12XboxCreateDevice`). A native D3D12-to-Vulkan host surface, SEH/unwind, full window/input/audio modules, real TEB/PEB loader structures, and broader HLE modules are still outstanding.
 
 ## Hardening and test matrix
 
@@ -78,7 +79,7 @@ Tests cover both available Vulkan devices and skip a vendor cleanly when it is a
 - Phase 2: format table and GPU round trips (BC1/BC4/BC5/BC7, depth formats), memory budgets, compute storage-image readback
 - Phase 3: representative cached-shader translation and reflection, exact known-pattern rendering
 - Phase 4: bindless descriptors, push constants, pipeline cache, dynamic UBO offsets, indirect dispatch, texel-buffer sets 1/4, task/mesh pipeline rendering, direct/indirect/mesh `LVKT` replay
-- Phase 5: PE32+ parse/rejection, Win64→SysV import bridging and callee-saved preservation, unresolved-import fallback logging, forced-base relocation execution, TLS initialization/callback execution, optional local-image inventory/mapping test
+- Phase 5: PE32+ parse/rejection, Win64→SysV import bridging and callee-saved preservation, floating-point return delivery through XMM0, unresolved-import fallback logging, forced-base relocation execution, TLS initialization/callback execution, optional local-image inventory/mapping test
 
 The cross-vendor replay checks assert byte-identical output between AMD RADV and NVIDIA where both are present.
 
@@ -88,8 +89,8 @@ Phase 5 is the runtime integration layer:
 
 1. Backend-neutral GPU host seam sitting above `larp-vk`
 2. Linux PE loader/ABI/TEB/SEH and HLE module integration
-   - done: PE32+ parsing, Linux mapping/relocations, Win64 ABI thunks, host registry, TLS initialization, dynamic export thunks, module loader registry, core/CRT startup services, forked entry probe
-   - next: thread creation with per-thread TEB/TLS, full TEB/PEB fields, Windows SEH/unwind handling, and HLE modules covering memory, files, synchronization, and the graphics API import surface
+   - done: PE32+ parsing, Linux mapping/relocations, Win64 ABI thunks, host registry, TLS initialization, dynamic export thunks, module loader registry, native guest threads with per-thread TEB/TLS, synchronization primitives, overlapped filesystem HLE, core/CRT startup and math/string/convert/utility/heap services, forked entry probe
+   - next: native D3D12-compatible host surface above the backend-neutral GPU seam, Windows SEH/unwind handling, full TEB/PEB loader structures, and HLE modules covering remaining window, input, audio, networking, and runtime modules
 3. Full application command-stream capture into `LVKT` (or a capture adapter) for multi-pass validation
 4. Native Linux frame loop, presentation, input, and audio host interfaces
 5. Remove the compatibility-layer fallback from the default path once native parity is validated

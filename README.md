@@ -24,7 +24,7 @@ No proprietary binaries, shaders, textures, saves, captures, or derived assets a
 - Type-separated bindless descriptor heap (sets 0–5), push constants, dynamic offsets, indirect dispatch, and persisted driver pipeline cache
 - Task/mesh pipeline support and an `LVKT` v2 frame/command trace format with offline Vulkan replay
 - Exact cross-GPU replay verification: identical output on AMD RADV and NVIDIA Vulkan
-- Phase 5 runtime foundation (`larp-runtime`): bounds-checked PE32+ parser, Linux `mmap` loader with DIR64 relocations, per-import Win64 ABI thunks, dynamic `GetProcAddress` export thunks, TLS template/initialization and callbacks, a host-service registry with core/CRT HLE startup services, and forked timeout-guarded entry probing that reaches the runtime main loop
+- Phase 5 runtime foundation (`larp-runtime`): bounds-checked PE32+ parser, Linux `mmap` loader with DIR64 relocations, per-import Win64 ABI thunks (integer and floating-point returns), dynamic `GetProcAddress` export thunks, TLS template/initialization and callbacks, per-thread TEB/TLS for native guest threads, real synchronization primitives (events, semaphores, mutexes, condition variables, critical sections, SRW locks), an overlapped-capable filesystem HLE rooted at a configurable filesystem root, core/CRT startup services, and forked timeout-guarded entry probing
 
 ## Tested GPUs
 
@@ -102,7 +102,7 @@ The `larp-vk` crate is split into focused modules:
 - `vktranslate` — offline DXIL/DXBC → SPIR-V batch translator with cache and validation
 - `vkreplay` — create/replay `LVKT` traces; compare replay output with an RGBA reference
 - `pecheck` (`larp-runtime`) — offline PE32+ header/section/import/relocation/TLS/exception inventory; optional `--map` relocation smoke test
-- `perun` (`larp-runtime`) — forked, timeout-guarded probe that maps a PE image natively and logs the first host-service calls (bring-up diagnostic only)
+- `perun` (`larp-runtime`) — forked, timeout-guarded probe that maps a PE image natively and logs host-service calls through the real generated thunks (bring-up diagnostic only; set `LARP_FS_ROOT` or run from the image's data directory when the image opens relative/virtual files)
 
 ## Migration phases
 
@@ -113,7 +113,7 @@ The `larp-vk` crate is split into focused modules:
 | 2 — Resources, formats, barriers | complete | Allocator, BC/depth/compute tests, memory budgets, validation clean |
 | 3 — Shader bridge + reflection | complete | DXIL→SPIR-V, cache, validation, reflection, exact pattern render |
 | 4 — Descriptors, pipelines, replay | complete | Bindless heap, push constants, indirect, task/mesh, `LVKT` v2, exact oracle replay |
-| 5 — Runtime integration | in progress | Linux PE loader + Win64 ABI thunks + TLS + dynamic export thunks + module registry + minimal core/CRT startup HLE verified on synthetic fixtures and a local image; probe passes CRT init into the runtime loop; backend-neutral GPU seam, threads/SEH, and broader HLE modules next |
+| 5 — Runtime integration | in progress | Linux PE loader + Win64 ABI thunks + TLS + dynamic exports + module registry + native guest threads/synchronization + overlapped file HLE + core/CRT startup services verified on synthetic fixtures and local images; the probe completes CRT startup, starts worker threads, parses archive-backed files, and reaches the graphics device creation boundary; the D3D12 host surface, SEH/unwind, and broader HLE modules remain next |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for detailed phase notes and the migration roadmap.
 
@@ -199,6 +199,7 @@ The patch splits `ResourceDescriptorHeap[]` resources into the type-separated bi
 | `LARP_VK_SPIRV_CACHE=/path/to/dir` | Persistent SPIR-V cache output directory |
 | `LARP_SPIRV_VAL=/path/to/spirv-val` | Explicit `spirv-val` binary |
 | `LARP_RUNTIME_IMAGE=/path/to/app.exe` | Optional local PE image for the `phase5` parse/map test (skips when unset) |
+| `LARP_FS_ROOT=/path/to/root` | Filesystem root used to resolve guest paths/drive letters (`X:\...` maps below this directory; defaults to the process working directory) |
 
 ## `LVKT` frame trace
 

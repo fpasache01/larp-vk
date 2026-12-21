@@ -295,6 +295,27 @@ fn loads_image_and_bridges_win64_import_call_to_host_handler() {
 }
 
 #[test]
+fn import_thunk_places_float_return_in_xmm0() {
+    let _guard = SERIAL.lock().unwrap();
+    let mut bytes = synthetic_pe();
+    #[rustfmt::skip]
+    let code: &[u8] = &[
+        0x48, 0x83, 0xEC, 0x28,                         // sub rsp, 0x28
+        0xFF, 0x15, 0x56, 0x10, 0x00, 0x00,             // call qword ptr [rip + 0x1056] -> IAT
+        0x66, 0x0F, 0x7E, 0xC0,                         // movd eax, xmm0
+        0x48, 0x83, 0xC4, 0x28,                         // add rsp, 0x28
+        0xC3,                                           // ret
+    ];
+    bytes[0x200..0x200 + code.len()].copy_from_slice(code);
+    let mut registry = HostRegistry::new();
+    registry.register("host.dll", "GetAnswer", |_| 0x3fc0_0000);
+    let loaded = LoadedImage::load(&bytes, &registry).expect("load synthetic PE");
+    // SAFETY: entry only calls a registered host thunk and returns XMM0 bits in EAX.
+    let result = unsafe { loaded.call_entry() }.expect("call entry");
+    assert_eq!(result, 0x3fc0_0000);
+}
+
+#[test]
 fn unresolved_import_logs_call_and_returns_zero() {
     let _guard = SERIAL.lock().unwrap();
     let bytes = synthetic_pe();
