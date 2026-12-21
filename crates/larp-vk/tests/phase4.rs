@@ -188,6 +188,25 @@ fn bindless_roundtrip(device: &Device) -> Result<()> {
     assert!(second_hit);
     assert_eq!(pipeline, pipeline_again);
     assert_eq!(cache.compute_count(), 1);
+
+    // Persist the driver cache blob, reload it into a fresh cache, and verify that
+    // pipelines can still be created through the reloaded cache.
+    let cache_path = std::env::temp_dir().join(format!(
+        "larp-vk-pipeline-cache-{}-{}.bin",
+        std::process::id(),
+        blake3::hash(device.info.name.as_bytes()).to_hex()
+    ));
+    cache.save_to_file(device, &cache_path)?;
+    assert!(cache_path.is_file());
+    let mut reloaded = PipelineCache::load_from_file(device, &cache_path)?;
+    let _ = std::fs::remove_file(&cache_path);
+    let (reloaded_pipeline, reloaded_hit) =
+        reloaded.get_or_create_compute(device, &key, pipeline_info)?;
+    assert!(!reloaded_hit);
+    assert_ne!(reloaded_pipeline, vk::Pipeline::null());
+    assert_eq!(reloaded.compute_count(), 1);
+    reloaded.destroy(device);
+
     // SAFETY: the pipeline compiled the module; the module is no longer used.
     unsafe { device.device.destroy_shader_module(shader, None) };
 
@@ -633,10 +652,7 @@ fn replay_checks(device: &Device) -> Result<Vec<u8>> {
         &pattern_rgba(64, 64),
     );
     let _ = write_ppm(
-        &std::env::temp_dir().join(format!(
-            "larp-vk-replay-{}.ppm",
-            device.info.vendor_id
-        )),
+        &std::env::temp_dir().join(format!("larp-vk-replay-{}.ppm", device.info.vendor_id)),
         out.width,
         out.height,
         &out.rgba,

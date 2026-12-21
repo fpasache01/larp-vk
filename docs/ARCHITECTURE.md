@@ -50,7 +50,9 @@ The included `tools/dxil-spirv-bindless-global-heap.patch` updates global-heap r
 
 ### Pipelines and replay
 
-`PipelineCache` creates compute, raster, and task/mesh pipelines with BLAKE3 keys and tracks cache hits. `LVKT` v2 serializes embedded SPIR-V, push constants, draw/dispatch arguments, optional texture data, and pipeline kind. `vkreplay` runs these traces headlessly and can compare the RGBA output against a reference with a configurable tolerance.
+`PipelineCache` creates compute, raster, and task/mesh pipelines with BLAKE3 keys and tracks cache hits. Driver-owned pipeline cache blobs can be loaded at startup and saved atomically at shutdown via `load_from_file`/`save_to_file`, avoiding first-frame pipeline compilation on warm starts. `LVKT` v2 serializes embedded SPIR-V, push constants, draw/dispatch arguments, optional texture data, and pipeline kind. `vkreplay` runs these traces headlessly and can compare the RGBA output against a reference with a configurable tolerance.
+
+Release builds use whole-program LTO with a single codegen unit, matching the optimization profile used by performance-tuned D3D12-to-Vulkan compatibility layers.
 
 ## Hardening and test matrix
 

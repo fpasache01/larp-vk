@@ -21,7 +21,7 @@ No proprietary binaries, shaders, textures, saves, captures, or derived assets a
 - Native Vulkan 1.3 device layer for **AMD RADV** and **NVIDIA proprietary Vulkan**
 - Resource allocator, subresource layout tracking, `synchronization2` barriers, and D3D12/DXGI format mapping
 - DXIL/DXBC → SPIR-V shader bridge with BLAKE3 content-addressed cache, SPIR-V validation, reflection, and bindless layout support
-- Type-separated bindless descriptor heap (sets 0–5), push constants, dynamic offsets, indirect dispatch, and pipeline cache
+- Type-separated bindless descriptor heap (sets 0–5), push constants, dynamic offsets, indirect dispatch, and persisted driver pipeline cache
 - Task/mesh pipeline support and an `LVKT` v2 frame/command trace format with offline Vulkan replay
 - Exact cross-GPU replay verification: identical output on AMD RADV and NVIDIA Vulkan
 
@@ -91,7 +91,7 @@ The `larp-vk` crate is split into focused modules:
 | `shader.rs` | DXIL/DXBC extraction, external `dxil-spirv` translation, `spirv-val`, SPIR-V cache |
 | `reflection.rs` | Standalone SPIR-V reflection including runtime descriptor arrays |
 | `descriptors.rs` | Descriptor layouts/allocator and six-set bindless heap (sampled images, uniform texel buffers, samplers, storage images, storage texel buffers, uniform buffers) |
-| `pipeline.rs` | Shader modules, bindless pipeline layouts, push constants, pipeline cache |
+| `pipeline.rs` | Shader modules, bindless pipeline layouts, push constants, pipeline cache and disk persistence |
 | `replay.rs` | `LVKT` v1/v2 trace codec and offline raster/mesh replay |
 
 ### Binaries

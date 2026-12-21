@@ -12,3 +12,9 @@ publish = true
 [workspace.dependencies]
 anyhow = "1"
 blake3 = "1"
+
+# Release code generation mirrors the optimization profile used by performance-focused
+# D3D12-to-Vulkan compatibility layers: whole-program LTO and one codegen unit.
+[profile.release]
+lto = "fat"
+codegen-units = 1

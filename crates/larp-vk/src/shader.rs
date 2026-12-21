@@ -357,7 +357,11 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert_ne!(
-            ShaderCache::key_with_options(b"DXBCone", "nvidia", TranslateOptions::bindless_standard()),
+            ShaderCache::key_with_options(
+                b"DXBCone",
+                "nvidia",
+                TranslateOptions::bindless_standard()
+            ),
             ShaderCache::key_with_options(b"DXBCone", "nvidia", TranslateOptions::direct())
         );
     }

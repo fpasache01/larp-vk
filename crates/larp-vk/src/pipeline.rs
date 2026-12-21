@@ -5,7 +5,9 @@ use crate::descriptors::{BINDLESS_ROOT_PARAMETERS_BYTES, BindlessHeap};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
 use std::collections::HashMap;
+use std::fs;
 use std::io::Cursor;
+use std::path::Path;
 
 pub fn create_shader_module(device: &Device, spirv: &[u8]) -> Result<vk::ShaderModule> {
     let words = ash::util::read_spv(&mut Cursor::new(spirv))
@@ -112,11 +114,21 @@ pub struct PipelineCache {
 
 impl PipelineCache {
     pub fn new(device: &Device) -> Result<Self> {
-        // SAFETY: valid empty pipeline-cache create info.
+        Self::with_data(device, &[])
+    }
+
+    /// Create a pipeline cache seeded with a previously saved driver cache blob.
+    pub fn with_data(device: &Device, data: &[u8]) -> Result<Self> {
+        let info = if data.is_empty() {
+            vk::PipelineCacheCreateInfo::default()
+        } else {
+            vk::PipelineCacheCreateInfo::default().initial_data(data)
+        };
+        // SAFETY: valid pipeline-cache create info; `data` lives through the call.
         let handle = unsafe {
             device
                 .device
-                .create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None)
+                .create_pipeline_cache(&info, None)
                 .context("create pipeline cache")?
         };
         Ok(Self {
@@ -124,6 +136,49 @@ impl PipelineCache {
             compute: HashMap::new(),
             graphics: HashMap::new(),
         })
+    }
+
+    /// Export the driver-owned pipeline cache blob for warm startup reuse.
+    pub fn data(&self, device: &Device) -> Result<Vec<u8>> {
+        // SAFETY: `self.handle` belongs to this device and is not destroyed.
+        unsafe {
+            device
+                .device
+                .get_pipeline_cache_data(self.handle)
+                .context("get pipeline cache data")
+                .map(|slice| slice.to_vec())
+        }
+    }
+
+    /// Load a cache blob from `path`, or start empty if the file does not exist.
+    pub fn load_from_file(device: &Device, path: &Path) -> Result<Self> {
+        let data = match fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read pipeline cache {}", path.display()));
+            }
+        };
+        Self::with_data(device, &data)
+    }
+
+    /// Persist the driver cache blob atomically for the next process start.
+    pub fn save_to_file(&self, device: &Device, path: &Path) -> Result<()> {
+        let data = self.data(device)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create pipeline cache directory {}", parent.display()))?;
+        }
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&tmp, &data)
+            .with_context(|| format!("write pipeline cache {}", tmp.display()))?;
+        fs::rename(&tmp, path)
+            .with_context(|| format!("publish pipeline cache {}", path.display()))?;
+        Ok(())
     }
 
     /// Returns `(pipeline, cache_hit)`.
