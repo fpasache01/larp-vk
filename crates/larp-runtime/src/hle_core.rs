@@ -12,7 +12,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const WINDOWS_EPOCH_OFFSET_SECS: u64 = 11_644_473_600;
@@ -27,6 +27,8 @@ static IMAGE_BASE: AtomicU64 = AtomicU64::new(0);
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(0x1000);
 static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(0x1000);
 static RAND_STATE: AtomicU32 = AtomicU32::new(1);
+static CRT_ERRNO: AtomicI32 = AtomicI32::new(0);
+static ONEXIT_TABLE: OnceLock<u64> = OnceLock::new();
 
 fn next_thread_id() -> u32 {
     NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed)
@@ -1395,6 +1397,20 @@ fn d3d12_child_vtable() -> u64 {
     })
 }
 
+/// Shared vtable for synthetic `XboxBvhBuilder` objects, built once.
+fn xbox_bvh_builder_vtable() -> u64 {
+    static VTABLE: OnceLock<u64> = OnceLock::new();
+    *VTABLE.get_or_init(|| {
+        let object = build_synthetic_com(
+            "XboxBvhBuilder.dll",
+            "XboxBvhBuilder",
+            FAKE_COM_VTABLE_SLOTS,
+        );
+        // SAFETY: build_synthetic_com returns a pointer to a leaked qword holding the vtable.
+        unsafe { (object as *const u64).read_unaligned() }
+    })
+}
+
 /// Allocate a fresh synthetic D3D12 child object referencing the shared child vtable.
 fn new_d3d12_child() -> u64 {
     let vtable_ptr = d3d12_child_vtable();
@@ -1406,6 +1422,31 @@ fn new_d3d12_child() -> u64 {
 /// XMem sub-range base there and later expects child slot 9 (`GetGPUVirtualAddress`-like)
 /// to return exactly that address (Xbox unified memory: GPU VA == CPU VA).
 static D3D12_REGISTERED_BASE: AtomicU64 = AtomicU64::new(0);
+
+/// Emulate the XS-side descriptor-heap bump. The guest registers a heap struct
+/// `{used, capacity}` (capacity 0x4000000 or 0x5200000) on its stack and later asserts
+/// `capacity - used <= 0x1fffff`; only the real XS DLL side effects advance `used`.
+/// Our slot stubs must therefore bump it: scan the guest stack upward from the call frame
+/// for the distinctive capacity qword and advance `used` by half the capacity (capped).
+fn bump_guest_descriptor_heap(original_rsp: u64) {
+    if original_rsp == 0 {
+        return;
+    }
+    let mut address = original_rsp.wrapping_add(7) & !7;
+    for _ in 0..2048 {
+        if range_writable(address, 16) {
+            // SAFETY: range_writable verified both qwords lie in a writable mapping.
+            let used = unsafe { (address as *const u64).read_unaligned() };
+            let capacity = unsafe { (address.wrapping_add(8) as *const u64).read_unaligned() };
+            if (capacity == 0x400_0000 || capacity == 0x520_0000) && used <= capacity {
+                let bumped = used.saturating_add(capacity / 2).min(capacity);
+                write_u64(address, bumped);
+                return;
+            }
+        }
+        address = address.wrapping_add(8);
+    }
+}
 
 fn load_module_handle(name: &str) -> Option<u64> {
     let normalized = normalize_module_name(name);
@@ -2269,6 +2310,7 @@ fn hle_virtual_alloc(address: u64, size: u64, alloc_type: u32, protect: u32) -> 
         let _ = alloc_type;
         allocs.insert(base, len);
     }
+    bump_maps_generation();
     base
 }
 
@@ -2285,7 +2327,12 @@ fn hle_virtual_free(address: u64) -> u64 {
     };
     // SAFETY: address/len came from our own tracked anonymous mapping.
     let rc = unsafe { libc::munmap(address as *mut libc::c_void, len as usize) };
-    if rc == 0 { 1 } else { 0 }
+    if rc == 0 {
+        bump_maps_generation();
+        1
+    } else {
+        0
+    }
 }
 
 /// Win32 `VirtualFree(lpAddress, dwSize, dwFreeType)` shim over the tracked reservations.
@@ -2531,10 +2578,147 @@ pub fn set_image_base(base: u64) {
 }
 
 fn write_u64(address: u64, value: u64) {
-    if address != 0 {
-        // SAFETY: the Windows caller supplied a writable out-pointer argument.
-        unsafe { (address as *mut u64).write_unaligned(value) };
+    let _ = try_write_u64(address, value);
+}
+
+/// Per-image writable page runs (absolute-offset pairs) registered by the loader from the
+/// exact per-page protections it applied. Authoritative for addresses inside an image:
+/// a write into a read-only section (e.g. `.rdata`) is rejected instead of faulting.
+struct ImageWritableRuns {
+    base: u64,
+    size: u64,
+    runs: Vec<(u64, u64)>,
+}
+
+static IMAGE_WRITABLE_RUNS: OnceLock<RwLock<Vec<ImageWritableRuns>>> = OnceLock::new();
+static MAPS_GENERATION: AtomicU64 = AtomicU64::new(0);
+static MAPS_CACHE: OnceLock<RwLock<(u64, Arc<Vec<(u64, u64)>>)>> = OnceLock::new();
+
+fn bump_maps_generation() {
+    MAPS_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Register the writable page runs of a mapped image (called by the loader after applying
+/// final protections). Re-registering the same base replaces the previous entry.
+pub fn register_image_writable_runs(base: u64, size: u64, runs: Vec<(u64, u64)>) {
+    let registry = IMAGE_WRITABLE_RUNS.get_or_init(|| RwLock::new(Vec::new()));
+    let mut entries = registry.write().unwrap_or_else(|p| p.into_inner());
+    entries.retain(|entry| entry.base != base);
+    entries.push(ImageWritableRuns { base, size, runs });
+    drop(entries);
+    bump_maps_generation();
+}
+
+/// Remove a mapped image's writable-run registration (called when the image is dropped).
+pub fn unregister_image_writable_runs(base: u64) {
+    let registry = IMAGE_WRITABLE_RUNS.get_or_init(|| RwLock::new(Vec::new()));
+    registry
+        .write()
+        .unwrap_or_else(|p| p.into_inner())
+        .retain(|entry| entry.base != base);
+    bump_maps_generation();
+}
+
+fn parse_writable_maps() -> Vec<(u64, u64)> {
+    let Ok(text) = std::fs::read_to_string("/proc/self/maps") else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(range), Some(perms)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if perms.as_bytes().get(1) != Some(&b'w') {
+            continue;
+        }
+        let Some((start, end)) = range.split_once('-') else {
+            continue;
+        };
+        let (Ok(start), Ok(end)) = (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
+        else {
+            continue;
+        };
+        if end > start {
+            ranges.push((start, end));
+        }
     }
+    ranges
+}
+
+fn maps_writable_ranges(force_refresh: bool) -> Arc<Vec<(u64, u64)>> {
+    let cache = MAPS_CACHE.get_or_init(|| RwLock::new((u64::MAX, Arc::new(Vec::new()))));
+    let generation = MAPS_GENERATION.load(Ordering::Relaxed);
+    if !force_refresh {
+        let snapshot = cache.read().unwrap_or_else(|p| p.into_inner());
+        if snapshot.0 == generation {
+            return Arc::clone(&snapshot.1);
+        }
+    }
+    let mut snapshot = cache.write().unwrap_or_else(|p| p.into_inner());
+    let generation = MAPS_GENERATION.load(Ordering::Relaxed);
+    if !force_refresh && snapshot.0 == generation {
+        return Arc::clone(&snapshot.1);
+    }
+    let ranges = Arc::new(parse_writable_maps());
+    *snapshot = (generation, Arc::clone(&ranges));
+    ranges
+}
+
+/// Whether `[address, address+len)` lies within a single writable mapping. Image ranges are
+/// answered from the loader-registered runs; everything else (stack/heap/reservations) from a
+/// generation-cached `/proc/self/maps` snapshot, refreshed once on a miss.
+fn range_writable(address: u64, len: u64) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if address < 0x1_0000 {
+        return false;
+    }
+    let Some(end) = address.checked_add(len) else {
+        return false;
+    };
+    let high = address >> 47;
+    if high != 0 && high != 0x1_ffff {
+        return false;
+    }
+    if let Some(registry) = IMAGE_WRITABLE_RUNS.get() {
+        let entries = registry.read().unwrap_or_else(|p| p.into_inner());
+        if let Some(image) = entries
+            .iter()
+            .find(|entry| address >= entry.base && address < entry.base.saturating_add(entry.size))
+        {
+            let offset = address - image.base;
+            return image
+                .runs
+                .iter()
+                .any(|&(start, run_len)| offset >= start && end - image.base <= start + run_len);
+        }
+    }
+    let contains = |force: bool| {
+        let ranges = maps_writable_ranges(force);
+        let index = ranges.partition_point(|&(start, _)| start <= address);
+        index != 0 && {
+            let (start, range_end) = ranges[index - 1];
+            address >= start && end <= range_end
+        }
+    };
+    contains(false) || contains(true)
+}
+
+/// Guarded guest-pointer write: succeeds only if the 8-byte range is writable.
+fn try_write_u64(address: u64, value: u64) -> bool {
+    if !range_writable(address, 8) {
+        return false;
+    }
+    // SAFETY: range_writable just verified a writable mapping contains the full span.
+    unsafe { (address as *mut u64).write_unaligned(value) };
+    true
+}
+
+/// Guarded span validation for multi-qword handlers (validate once, then write unchecked).
+fn try_write_range(address: u64, len: u64) -> bool {
+    range_writable(address, len)
 }
 
 fn ensure_argv() -> u64 {
@@ -2681,6 +2865,57 @@ fn get_logical_processor_information(buffer: u64, returned_length: u64) -> u64 {
         (returned_length as *mut u32).write_unaligned(ENTRY_SIZE);
     }
     LAST_ERROR.store(0, Ordering::Relaxed);
+    1
+}
+
+fn global_memory_status_ex(address: u64) -> u64 {
+    // MEMORYSTATUSEX is 64 bytes on x64.
+    if address == 0 {
+        LAST_ERROR.store(87, Ordering::Relaxed); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    const GIB: u64 = 1 << 30;
+    let mut info: libc::sysinfo = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid, zero-initialised sysinfo buffer for the call.
+    let ok = unsafe { libc::sysinfo(&mut info) } == 0;
+    let (total_phys, avail_phys, total_page_file, avail_page_file) = if ok {
+        let unit = u64::from(info.mem_unit.max(1));
+        let total = (info.totalram as u64).saturating_mul(unit);
+        let avail = (info.freeram as u64).saturating_mul(unit);
+        let swap_total = (info.totalswap as u64).saturating_mul(unit);
+        let swap_free = (info.freeswap as u64).saturating_mul(unit);
+        if total == 0 {
+            (16 * GIB, 8 * GIB, 16 * GIB, 8 * GIB)
+        } else {
+            (
+                total,
+                avail.min(total),
+                total.saturating_add(swap_total),
+                avail.saturating_add(swap_free),
+            )
+        }
+    } else {
+        (16 * GIB, 8 * GIB, 16 * GIB, 8 * GIB)
+    };
+    let memory_load = if total_phys > 0 {
+        ((total_phys - avail_phys.min(total_phys)) * 100 / total_phys).min(100) as u32
+    } else {
+        0
+    };
+    let total_virtual = 128 * 1024 * GIB;
+    // SAFETY: caller supplies a writable 64-byte MEMORYSTATUSEX buffer.
+    unsafe {
+        let base = address as *mut u8;
+        (base.add(0) as *mut u32).write_unaligned(64); // dwLength / cbSize
+        (base.add(4) as *mut u32).write_unaligned(memory_load); // dwMemoryLoad
+    }
+    write_u64(address.wrapping_add(8), total_phys);
+    write_u64(address.wrapping_add(16), avail_phys);
+    write_u64(address.wrapping_add(24), total_page_file);
+    write_u64(address.wrapping_add(32), avail_page_file);
+    write_u64(address.wrapping_add(40), total_virtual);
+    write_u64(address.wrapping_add(48), total_virtual);
+    write_u64(address.wrapping_add(56), 0); // ullAvailExtendedVirtual
     1
 }
 
@@ -3465,6 +3700,36 @@ pub fn install_core(registry: &mut HostRegistry) {
         u64::from(teb::current_thread_id().unwrap_or_else(current_tid))
     });
     registry.register(
+        "api-ms-win-core-processthreads-l1-1-1.dll",
+        "IsProcessorFeaturePresent",
+        |call| {
+            // PF_* ids reported present on the host (winbase.h): 0=PF_FLOATING_POINT_PRESENT,
+            // 1=PF_COMPARE_EXCHANGE_DOUBLE, 2=PF_486_CPU_PRESENT,
+            // 3=PF_MMX_INSTRUCTIONS_AVAILABLE, 4=PF_PPC_MOVEMM64_INSTRUCTIONS_AVAILABLE,
+            // 5=PF_ALPHA_BYTE_INSTRUCTIONS_AVAILABLE, 6=PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE),
+            // 10=PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2), 13=PF_SSE3_INSTRUCTIONS_AVAILABLE.
+            match call.rcx as u32 {
+                0..=6 | 10 | 13 => 1,
+                _ => 0,
+            }
+        },
+    );
+    registry.register(
+        "api-ms-win-core-processthreads-l1-1-1.dll",
+        "GetCurrentThreadStackLimits",
+        |call| {
+            // Approximate the current stack pointer with a local's address:
+            // high = RSP rounded up to 64K + 64K, low = high - 8 MiB.
+            let marker = 0u8;
+            let rsp = &marker as *const u8 as u64;
+            let high = (rsp.wrapping_add(0xFFFF) & !0xFFFFu64).wrapping_add(0x1_0000);
+            let low = high.wrapping_sub(8 * 1024 * 1024);
+            write_u64(call.rcx, low);
+            write_u64(call.rdx, high);
+            0
+        },
+    );
+    registry.register(
         "api-ms-win-core-sysinfo-l1-1-0.dll",
         "GetSystemTimeAsFileTime",
         |call| {
@@ -3502,6 +3767,11 @@ pub fn install_core(registry: &mut HostRegistry) {
         "api-ms-win-core-sysinfo-l1-1-0.dll",
         "GetLogicalProcessorInformation",
         |call| get_logical_processor_information(call.rcx, call.rdx),
+    );
+    registry.register(
+        "api-ms-win-core-sysinfo-l1-1-0.dll",
+        "GlobalMemoryStatusEx",
+        |call| global_memory_status_ex(call.rcx),
     );
     registry.register(
         "api-ms-win-core-profile-l1-1-0.dll",
@@ -3571,6 +3841,34 @@ pub fn install_core(registry: &mut HostRegistry) {
         }
         0
     });
+    registry.register("api-ms-win-crt-runtime-l1-1-0.dll", "_errno", |_| {
+        &CRT_ERRNO as *const AtomicI32 as u64
+    });
+    registry.register("api-ms-win-crt-runtime-l1-1-0.dll", "_get_errno", |call| {
+        if call.rcx != 0 {
+            // SAFETY: caller supplies a writable int* out-pointer.
+            unsafe {
+                (call.rcx as *mut i32).write_unaligned(CRT_ERRNO.load(Ordering::Relaxed));
+            }
+        }
+        0
+    });
+    registry.register("api-ms-win-crt-runtime-l1-1-0.dll", "_set_errno", |call| {
+        CRT_ERRNO.store(call.rcx as i32, Ordering::Relaxed);
+        0
+    });
+    registry.register(
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "_initialize_onexit_table",
+        |call| {
+            let table = *ONEXIT_TABLE.get_or_init(|| {
+                // SAFETY: ownership is intentionally leaked so the table address stays valid.
+                Box::leak(Box::new([0u64; 2])).as_ptr() as u64
+            });
+            write_u64(call.rcx, table);
+            0
+        },
+    );
     registry.register("api-ms-win-crt-runtime-l1-1-0.dll", "_set_app_type", |_| 0);
     registry.register(
         "api-ms-win-crt-runtime-l1-1-0.dll",
@@ -4582,6 +4880,12 @@ pub fn install_core(registry: &mut HostRegistry) {
         }
         0
     });
+    // Slot 20 is the guest's per-item slot allocation: the real XS side advances the
+    // registered descriptor heap's used-bytes here, which the guest later budget-checks.
+    registry.register("d3d12_xs.dll", "D3D12Device#method20", |call| {
+        bump_guest_descriptor_heap(call.original_rsp);
+        0
+    });
     // Slot 25 is an allocation-info query: the guest reads a 16-byte struct from RCX and
     // checks `+8 == 0x1000` (alignment) and dword `+4 == 0`. Report a minimal 4K block.
     registry.register("d3d12_xs.dll", "D3D12Device#method25", |call| {
@@ -4610,6 +4914,30 @@ pub fn install_core(registry: &mut HostRegistry) {
     registry.register("d3d12_xs.dll", "D3D12Child#method9", |_| {
         D3D12_REGISTERED_BASE.load(Ordering::Relaxed)
     });
+    // XboxBvhBuilder constructor `(this, device, bool)`: install the synthetic vtable into
+    // the caller-allocated object and return `this`, as an MSVC ctor does.
+    registry.register(
+        "XboxBvhBuilder.dll",
+        "??0XboxBvhBuilder@@QEAA@PEAUID3D12Device11@@_N@Z",
+        |call| {
+            if call.rcx != 0 {
+                write_u64(call.rcx, xbox_bvh_builder_vtable());
+            }
+            call.rcx
+        },
+    );
+    registry.register("XboxBvhBuilder.dll", "XboxBvhBuilder#method0", |call| {
+        if call.r8 != 0 {
+            write_u64(call.r8, 0);
+        }
+        0x8000_4002 // E_NOINTERFACE
+    });
+    registry.register("XboxBvhBuilder.dll", "XboxBvhBuilder#method1", |_| 1); // AddRef
+    registry.register("XboxBvhBuilder.dll", "XboxBvhBuilder#method2", |_| 1); // Release
+    for index in 3..FAKE_COM_VTABLE_SLOTS {
+        let name = format!("XboxBvhBuilder#method{index}");
+        registry.register("XboxBvhBuilder.dll", &name, move |_| 0);
+    }
     registry.register("xmem.dll", "XMemVirtualAlloc", |call| {
         hle_virtual_alloc(call.rcx, call.rdx, call.r8 as u32, call.r9 as u32)
     });
@@ -4630,6 +4958,9 @@ pub fn install_core(registry: &mut HostRegistry) {
             // SAFETY: ABI-compliant callers pass a writable struct pointer whose first
             // qword is the requested page count; the count is capped before filling.
             let count = unsafe { (call.rdx as *const u64).read_unaligned() }.min(1_000_000);
+            if !try_write_range(call.r8, count.saturating_mul(8)) {
+                return 0;
+            }
             for i in 0..count {
                 write_u64(call.r8.wrapping_add(i * 8), 0x10_0000 + i * 0x1000);
             }

@@ -24,7 +24,7 @@ No proprietary binaries, shaders, textures, saves, captures, or derived assets a
 - Type-separated bindless descriptor heap (sets 0–5), push constants, dynamic offsets, indirect dispatch, and persisted driver pipeline cache
 - Task/mesh pipeline support and an `LVKT` v2 frame/command trace format with offline Vulkan replay
 - Exact cross-GPU replay verification: identical output on AMD RADV and NVIDIA Vulkan
-- Phase 5 runtime foundation (`larp-runtime`): bounds-checked PE32+ parser, Linux `mmap` loader with DIR64 relocations, per-import Win64 ABI thunks (integer and floating-point returns), dynamic `GetProcAddress` export thunks, TLS template/initialization and callbacks, per-thread TEB/TLS for native guest threads, real synchronization primitives (events, semaphores, mutexes, condition variables, critical sections, SRW locks), an overlapped-capable filesystem HLE rooted at a configurable filesystem root, core/CRT startup services, and forked timeout-guarded entry probing
+- Phase 5 runtime foundation (`larp-runtime`): bounds-checked PE32+ parser, Linux `mmap` loader with DIR64 relocations, per-import Win64 ABI thunks (integer and floating-point returns), dynamic `GetProcAddress` export thunks, TLS template/initialization and callbacks, per-thread TEB/TLS for native guest threads, real synchronization primitives (events, semaphores, mutexes, condition variables, critical sections, SRW locks), an overlapped-capable filesystem HLE rooted at a configurable filesystem root, core/CRT startup services, forked timeout-guarded entry probing, and synthetic D3D12/XMem device bring-up (wide synthetic device/child vtables, physical-page allocation, reservation carving, allocation-info queries)
 
 ## Tested GPUs
 

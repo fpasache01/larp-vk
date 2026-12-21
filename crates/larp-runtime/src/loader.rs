@@ -332,7 +332,12 @@ impl LoadedImage {
         }
 
         // Apply final per-page protections based on section flags.
-        apply_protections(&image, &info, page)?;
+        let writable_runs = apply_protections(&image, &info, page)?;
+        crate::hle_core::register_image_writable_runs(
+            image.base(),
+            image.len as u64,
+            writable_runs,
+        );
 
         let context = host::build_context(context_entries, options.max_records, registry.clone());
         host::set_active(context.clone());
@@ -408,6 +413,7 @@ impl LoadedImage {
 
 impl Drop for LoadedImage {
     fn drop(&mut self) {
+        crate::hle_core::unregister_image_writable_runs(self.base());
         host::clear_active(&self.auth);
         let _ = &self.thunk_arena;
     }
@@ -430,7 +436,7 @@ fn align_up(value: u64, alignment: u64) -> Result<u64> {
         .context("alignment overflow")
 }
 
-fn apply_protections(image: &Mapping, info: &PeInfo, page: usize) -> Result<()> {
+fn apply_protections(image: &Mapping, info: &PeInfo, page: usize) -> Result<Vec<(u64, u64)>> {
     let page_count = image.len / page;
     let mut perms = vec![libc::PROT_READ as u8; page_count];
     let header_pages = (info.size_of_headers as usize)
@@ -459,6 +465,7 @@ fn apply_protections(image: &Mapping, info: &PeInfo, page: usize) -> Result<()> 
             *perm |= flags as u8;
         }
     }
+    let mut writable_runs = Vec::new();
     let mut run_start = 0usize;
     while run_start < page_count {
         let flags = perms[run_start];
@@ -471,7 +478,13 @@ fn apply_protections(image: &Mapping, info: &PeInfo, page: usize) -> Result<()> 
             (run_end - run_start) * page,
             i32::from(flags),
         )?;
+        if flags as i32 & libc::PROT_WRITE != 0 {
+            writable_runs.push((
+                (run_start * page) as u64,
+                ((run_end - run_start) * page) as u64,
+            ));
+        }
         run_start = run_end;
     }
-    Ok(())
+    Ok(writable_runs)
 }
