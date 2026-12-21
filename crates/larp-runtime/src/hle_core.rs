@@ -1367,6 +1367,46 @@ fn direct_storage_object() -> u64 {
     })
 }
 
+/// Number of vtable slots exposed by the synthetic D3D12 device. The real `ID3D12Device` /
+/// Xbox-extended device interface is large; a generous slot count lets early bring-up observe
+/// which methods the application invokes before a native GPU host surface is wired in.
+const D3D12_DEVICE_SLOTS: usize = 512;
+
+/// Build (once) a synthetic COM object for `d3d12_xs.dll!D3D12XboxCreateDevice`.
+fn d3d12_device_object() -> u64 {
+    static OBJECT: OnceLock<u64> = OnceLock::new();
+    *OBJECT.get_or_init(|| build_synthetic_com("d3d12_xs.dll", "D3D12Device", D3D12_DEVICE_SLOTS))
+}
+
+/// Vtable slots for synthetic D3D12 child objects (queues, allocators, fences, resources...).
+/// The widest observed child interface calls slot 132, so size this like the device vtable.
+const D3D12_CHILD_SLOTS: usize = 512;
+
+/// Shared vtable for synthetic D3D12 child objects, built once.
+fn d3d12_child_vtable() -> u64 {
+    static VTABLE: OnceLock<u64> = OnceLock::new();
+    *VTABLE.get_or_init(|| {
+        let mut vtable = vec![0u64; D3D12_CHILD_SLOTS].into_boxed_slice();
+        for (index, slot) in vtable.iter_mut().enumerate() {
+            let name = format!("D3D12Child#method{index}");
+            *slot = resolve_dynamic_export("d3d12_xs.dll", &name).unwrap_or(0);
+        }
+        Box::leak(vtable).as_ptr() as u64
+    })
+}
+
+/// Allocate a fresh synthetic D3D12 child object referencing the shared child vtable.
+fn new_d3d12_child() -> u64 {
+    let vtable_ptr = d3d12_child_vtable();
+    let object: &'static mut u64 = Box::leak(Box::new(vtable_ptr));
+    object as *mut u64 as u64
+}
+
+/// Most recent in-reservation base passed to `D3D12Device#method15`. The guest registers an
+/// XMem sub-range base there and later expects child slot 9 (`GetGPUVirtualAddress`-like)
+/// to return exactly that address (Xbox unified memory: GPU VA == CPU VA).
+static D3D12_REGISTERED_BASE: AtomicU64 = AtomicU64::new(0);
+
 fn load_module_handle(name: &str) -> Option<u64> {
     let normalized = normalize_module_name(name);
     if normalized.is_empty() {
@@ -2246,6 +2286,59 @@ fn hle_virtual_free(address: u64) -> u64 {
     // SAFETY: address/len came from our own tracked anonymous mapping.
     let rc = unsafe { libc::munmap(address as *mut libc::c_void, len as usize) };
     if rc == 0 { 1 } else { 0 }
+}
+
+/// Win32 `VirtualFree(lpAddress, dwSize, dwFreeType)` shim over the tracked reservations.
+/// `MEM_RELEASE` (0x8000) with `dwSize == 0` releases the whole reservation; `MEM_DECOMMIT`
+/// (0x4000) is a no-op here because HLE reservations are mapped read/write from the start.
+fn hle_win32_virtual_free(address: u64, size: u64, free_type: u32) -> u64 {
+    const MEM_DECOMMIT: u32 = 0x4000;
+    const MEM_RELEASE: u32 = 0x8000;
+    if address == 0 {
+        LAST_ERROR.store(487, Ordering::Relaxed); // ERROR_INVALID_PARAMETER
+        return 0;
+    }
+    if free_type == MEM_RELEASE {
+        if size != 0 {
+            LAST_ERROR.store(87, Ordering::Relaxed); // ERROR_INVALID_PARAMETER
+            return 0;
+        }
+        let result = hle_virtual_free(address);
+        if result == 0 {
+            LAST_ERROR.store(487, Ordering::Relaxed);
+        }
+        return result;
+    }
+    // 0x8002 is the Xbox-style sub-range carve the guest allocator uses between
+    // XMemVirtualAlloc sub-allocations: it expects success for addresses inside the
+    // reservation. HLE reservations stay mapped RW, so this is a successful no-op.
+    const MEM_CARVE_SUBRANGE: u32 = 0x8002;
+    if free_type == MEM_CARVE_SUBRANGE {
+        let inside = virtual_allocations().lock().map_or(false, |allocs| {
+            allocs
+                .iter()
+                .any(|(&base, &len)| address >= base && address < base.saturating_add(len))
+        });
+        if inside {
+            return 1;
+        }
+        LAST_ERROR.store(487, Ordering::Relaxed);
+        return 0;
+    }
+    if free_type == MEM_DECOMMIT {
+        let inside = virtual_allocations().lock().map_or(false, |allocs| {
+            allocs
+                .iter()
+                .any(|(&base, &len)| address >= base && address < base.saturating_add(len))
+        });
+        if inside {
+            return 1;
+        }
+        LAST_ERROR.store(487, Ordering::Relaxed);
+        return 0;
+    }
+    LAST_ERROR.store(87, Ordering::Relaxed);
+    0
 }
 
 fn register_crt_memory(registry: &mut HostRegistry, module: &str) {
@@ -3427,6 +3520,14 @@ pub fn install_core(registry: &mut HostRegistry) {
         },
     );
     registry.register(
+        "api-ms-win-core-memory-l1-1-0.dll",
+        "VirtualAlloc",
+        |call| hle_virtual_alloc(call.rcx, call.rdx, call.r8 as u32, call.r9 as u32),
+    );
+    registry.register("api-ms-win-core-memory-l1-1-0.dll", "VirtualFree", |call| {
+        hle_win32_virtual_free(call.rcx, call.rdx, call.r8 as u32)
+    });
+    registry.register(
         "api-ms-win-core-errorhandling-l1-1-0.dll",
         "GetLastError",
         |_| LAST_ERROR.load(Ordering::Relaxed) as u64,
@@ -4391,6 +4492,124 @@ pub fn install_core(registry: &mut HostRegistry) {
         });
     }
     registry.register("d3d12_xs.dll", "D3D12ConfigureVirtualMemoryX", |_| 0);
+    registry.register("d3d12_xs.dll", "D3D12XboxCreateDevice", |call| {
+        let device = d3d12_device_object();
+        // The fourth argument (R9) is the `void**` out-device pointer in the Xbox create call.
+        if call.r9 != 0 {
+            write_u64(call.r9, device);
+        }
+        0 // S_OK
+    });
+    registry.register(
+        "d3d12_xs.dll",
+        "D3D12SerializeVersionedRootSignature",
+        |call| {
+            // Bring-up stub: report not-implemented until a native root-signature serializer exists.
+            // ppBlob (RDX) and ppErrorBlob (R8) are left untouched on failure.
+            let _ = (call.rdx, call.r8);
+            0x8000_4001 // E_NOTIMPL
+        },
+    );
+    // Synthetic D3D12 device vtable. IUnknown slots behave like a minimal COM object; every
+    // other method returns S_OK by default so bring-up can proceed until a native GPU host
+    // surface replaces these stubs with real semantics.
+    registry.register("d3d12_xs.dll", "D3D12Device#method0", |call| {
+        if call.r8 != 0 {
+            write_u64(call.r8, 0);
+        }
+        0x8000_4002 // E_NOINTERFACE
+    });
+    registry.register("d3d12_xs.dll", "D3D12Device#method1", |_| 1); // AddRef
+    registry.register("d3d12_xs.dll", "D3D12Device#method2", |_| 1); // Release
+    for index in 3..D3D12_DEVICE_SLOTS {
+        let name = format!("D3D12Device#method{index}");
+        registry.register("d3d12_xs.dll", &name, move |_| 0);
+    }
+    // Creation-style device methods observed during bring-up. Slot 48 takes `(desc, riid,
+    // void** out)` with the out pointer in R9. Slot 36 (CreateFence-like) takes
+    // `(initialValue, flags, riid, void** out)` with the out pointer as the fifth (stack) arg.
+    registry.register("d3d12_xs.dll", "D3D12Device#method48", |call| {
+        if call.r9 != 0 {
+            write_u64(call.r9, new_d3d12_child());
+        }
+        0
+    });
+    registry.register("d3d12_xs.dll", "D3D12Device#method36", |call| {
+        // SAFETY: ABI-compliant callers pass the out pointer as the fifth (stack) argument.
+        let out = unsafe { call.int_arg(4) };
+        if out != 0 {
+            write_u64(out, new_d3d12_child());
+        }
+        0
+    });
+    // Slot 9 (CreateCommandAllocator-like): `(type, riid, void** out)` with out in R9.
+    registry.register("d3d12_xs.dll", "D3D12Device#method9", |call| {
+        if call.r9 != 0 {
+            write_u64(call.r9, new_d3d12_child());
+        }
+        0
+    });
+    // Slot 73 (CreateCommittedResource-like): out pointer is the sixth (stack) argument.
+    registry.register("d3d12_xs.dll", "D3D12Device#method73", |call| {
+        // SAFETY: ABI-compliant callers pass the out pointer as the sixth (stack) argument.
+        let out = unsafe { call.int_arg(5) };
+        if out != 0 {
+            write_u64(out, new_d3d12_child());
+        }
+        0
+    });
+    // Slot 15 is called as `(this, 0)` at bring-up and its return value scales the guest's
+    // texture-dimension arithmetic (node-count-like); report a single node/GPU. It is also
+    // called with `(this, node, basePtr, size)` for XMem sub-ranges: remember an in-reservation
+    // base so child slot 9 can report it back as the unified-memory GPU VA.
+    registry.register("d3d12_xs.dll", "D3D12Device#method15", |call| {
+        if call.r8 != 0 && call.r9 != 0 {
+            let inside = virtual_allocations().lock().map_or(false, |allocs| {
+                allocs
+                    .iter()
+                    .any(|(&base, &len)| call.r8 >= base && call.r8 < base.saturating_add(len))
+            });
+            if inside {
+                D3D12_REGISTERED_BASE.store(call.r8, Ordering::Relaxed);
+            }
+        }
+        1
+    });
+    // Slot 14 follows the same `(desc, riid, void** out)` creation shape as slots 9/48.
+    registry.register("d3d12_xs.dll", "D3D12Device#method14", |call| {
+        if call.r9 != 0 {
+            write_u64(call.r9, new_d3d12_child());
+        }
+        0
+    });
+    // Slot 25 is an allocation-info query: the guest reads a 16-byte struct from RCX and
+    // checks `+8 == 0x1000` (alignment) and dword `+4 == 0`. Report a minimal 4K block.
+    registry.register("d3d12_xs.dll", "D3D12Device#method25", |call| {
+        if call.rcx != 0 {
+            write_u64(call.rcx, 0x1000);
+            write_u64(call.rcx.wrapping_add(8), 0x1000);
+        }
+        0
+    });
+    // Synthetic D3D12 child vtable: IUnknown slots plus S_OK defaults for bring-up.
+    registry.register("d3d12_xs.dll", "D3D12Child#method0", |call| {
+        if call.r8 != 0 {
+            write_u64(call.r8, 0);
+        }
+        0x8000_4002 // E_NOINTERFACE
+    });
+    registry.register("d3d12_xs.dll", "D3D12Child#method1", |_| 1); // AddRef
+    registry.register("d3d12_xs.dll", "D3D12Child#method2", |_| 1); // Release
+    for index in 3..D3D12_CHILD_SLOTS {
+        let name = format!("D3D12Child#method{index}");
+        registry.register("d3d12_xs.dll", &name, move |_| 0);
+    }
+    // Child slot 9 (`GetGPUVirtualAddress`-like): report the base the guest registered via
+    // device slot 15 so its unified-memory equality check passes; other call sites only
+    // require a non-negative result.
+    registry.register("d3d12_xs.dll", "D3D12Child#method9", |_| {
+        D3D12_REGISTERED_BASE.load(Ordering::Relaxed)
+    });
     registry.register("xmem.dll", "XMemVirtualAlloc", |call| {
         hle_virtual_alloc(call.rcx, call.rdx, call.r8 as u32, call.r9 as u32)
     });
@@ -4402,17 +4621,29 @@ pub fn install_core(registry: &mut HostRegistry) {
     registry.register("xmem.dll", "XMemAllocDefault", |call| {
         hle_virtual_alloc(0, call.rcx, 0x3000, 0x04)
     });
-    registry.register("xmem.dll", "XMemAllocatePhysicalPages", |_| 1);
+    registry.register("xmem.dll", "XMemAllocatePhysicalPages", |call| {
+        // `(flags, &countStruct, pfnBuffer)`: the caller stores the total page count in the
+        // first qword of the struct and expects the buffer filled with that many physical
+        // page addresses. Fill sequential fake pages and report success; the count qword
+        // is left unchanged (callers verify it still matches their request).
+        if call.rdx != 0 && call.r8 != 0 {
+            // SAFETY: ABI-compliant callers pass a writable struct pointer whose first
+            // qword is the requested page count; the count is capped before filling.
+            let count = unsafe { (call.rdx as *const u64).read_unaligned() }.min(1_000_000);
+            for i in 0..count {
+                write_u64(call.r8.wrapping_add(i * 8), 0x10_0000 + i * 0x1000);
+            }
+        }
+        1
+    });
     registry.register("xmem.dll", "XMemFreePhysicalPages", |_| 1);
     registry.register("xmem.dll", "XMemFreeDefault", |call| {
         if call.rcx != 0 { 1 } else { 0 }
     });
     registry.register("xmem.dll", "XMemMapPhysicalPages", |call| {
-        // Return a usable mapping base if an out pointer was supplied.
-        if call.rdx != 0 {
-            write_u64(call.rdx, call.rcx);
-        }
-        1
+        // `(baseAddress, numberOfPages, physicalPagesArray)`: returns the mapped base
+        // (callers test it for non-null). RDX is a count here, never an out-pointer.
+        if call.rcx != 0 { call.rcx } else { 1 }
     });
     registry.register("xmem.dll", "XMemMapPhysicalPagesScatter", |_| 1);
     registry.register("xmem.dll", "XMemTransferMemory", |_| 1);
