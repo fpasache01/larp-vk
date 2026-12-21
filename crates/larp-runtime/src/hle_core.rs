@@ -1397,6 +1397,19 @@ fn d3d12_child_vtable() -> u64 {
     })
 }
 
+/// Backing buffer for the synthetic serialized-root-signature blob.
+fn d3d12_blob_buffer() -> u64 {
+    static BUFFER: OnceLock<u64> = OnceLock::new();
+    *BUFFER.get_or_init(|| Box::leak(vec![0u8; 0x1000].into_boxed_slice()).as_ptr() as u64)
+}
+
+/// Build (once) a synthetic `ID3DBlob` for serialized root signatures (slots 3/4 expose a
+/// zeroed 4 KiB buffer/size; the guest consumes only those before handing bytes to the device).
+fn d3d12_blob_object() -> u64 {
+    static OBJECT: OnceLock<u64> = OnceLock::new();
+    *OBJECT.get_or_init(|| build_synthetic_com("d3d12_xs.dll", "D3D12Blob", 8))
+}
+
 /// Shared vtable for synthetic `XboxBvhBuilder` objects, built once.
 fn xbox_bvh_builder_vtable() -> u64 {
     static VTABLE: OnceLock<u64> = OnceLock::new();
@@ -4823,12 +4836,34 @@ pub fn install_core(registry: &mut HostRegistry) {
         "d3d12_xs.dll",
         "D3D12SerializeVersionedRootSignature",
         |call| {
-            // Bring-up stub: report not-implemented until a native root-signature serializer exists.
-            // ppBlob (RDX) and ppErrorBlob (R8) are left untouched on failure.
-            let _ = (call.rdx, call.r8);
-            0x8000_4001 // E_NOTIMPL
+            // Bring-up serializer: hand back a synthetic blob over a zeroed 4 KiB buffer and
+            // a null error blob. The guest factory treats any failure HRESULT here as fatal
+            // for the whole interned-resource path, so success must be reported.
+            if call.rdx == 0 || !try_write_range(call.rdx, 8) {
+                return 0x8000_4003; // E_POINTER
+            }
+            write_u64(call.rdx, d3d12_blob_object());
+            if call.r8 != 0 {
+                write_u64(call.r8, 0);
+            }
+            0 // S_OK
         },
     );
+    // Synthetic ID3DBlob vtable (slots 3/4 = GetBufferPointer/GetBufferSize).
+    registry.register("d3d12_xs.dll", "D3D12Blob#method0", |call| {
+        if call.r8 != 0 {
+            write_u64(call.r8, 0);
+        }
+        0x8000_4002 // E_NOINTERFACE
+    });
+    registry.register("d3d12_xs.dll", "D3D12Blob#method1", |_| 1); // AddRef
+    registry.register("d3d12_xs.dll", "D3D12Blob#method2", |_| 1); // Release
+    registry.register("d3d12_xs.dll", "D3D12Blob#method3", |_| d3d12_blob_buffer());
+    registry.register("d3d12_xs.dll", "D3D12Blob#method4", |_| 0x1000);
+    for index in 5..8 {
+        let name = format!("D3D12Blob#method{index}");
+        registry.register("d3d12_xs.dll", &name, move |_| 0);
+    }
     // Synthetic D3D12 device vtable. IUnknown slots behave like a minimal COM object; every
     // other method returns S_OK by default so bring-up can proceed until a native GPU host
     // surface replaces these stubs with real semantics.
@@ -4944,6 +4979,17 @@ pub fn install_core(registry: &mut HostRegistry) {
         write_u64(out, new_d3d12_child());
         0
     });
+    // Slot 16 creates the factory sub-resource from serialized bytes: out pointer is the
+    // sixth (stack) argument (`int_arg(5)`), after the IID stack argument.
+    registry.register("d3d12_xs.dll", "D3D12Device#method16", |call| {
+        // SAFETY: ABI-compliant callers pass the out pointer as the sixth (stack) argument.
+        let out = unsafe { call.int_arg(5) };
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
+        0
+    });
     // Slot 8 follows the `(desc, riid, void** out)` creation shape as slots 9/48.
     registry.register("d3d12_xs.dll", "D3D12Device#method8", |call| {
         let out = call.r9;
@@ -5045,6 +5091,24 @@ pub fn install_core(registry: &mut HostRegistry) {
         if call.rcx != 0 { call.rcx } else { 1 }
     });
     registry.register("xmem.dll", "XMemMapPhysicalPagesScatter", |_| 1);
+    registry.register("xg_xs.dll", "XGSuggestSwizzleMode", |call| {
+        // `(desc, flags, *outMode, ...)`: report the standard swizzle mode (0).
+        if call.r8 != 0 && try_write_range(call.r8, 4) {
+            // SAFETY: validated a writable 4-byte span at the caller-supplied out pointer.
+            unsafe { (call.r8 as *mut u32).write_unaligned(0) };
+        }
+        0
+    });
+    registry.register("xg_xs.dll", "XGCreateTextureComputer", |call| {
+        // `(desc, void** out, nativePtr, desc2)`: the out pointer is the second argument;
+        // the guest immediately calls vtable slot 8 on the returned object.
+        let out = call.rdx;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
+        0
+    });
     registry.register("xmem.dll", "XMemTransferMemory", |_| 1);
     registry.register("xmem.dll", "XMemGetWorkingSetStatistics", |call| {
         if call.rdx != 0 {
