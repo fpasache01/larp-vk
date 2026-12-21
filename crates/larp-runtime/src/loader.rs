@@ -6,6 +6,7 @@ compile_error!("larp-runtime's PE loader currently supports Linux only");
 
 use crate::host::{self, HostRegistry};
 use crate::pe::{PeImage, PeInfo, RelocationKind};
+use crate::tls::{self, TlsReport, TlsState};
 use crate::win64::{call_entry_win64, dispatch_address};
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
@@ -130,6 +131,7 @@ pub struct LoadedImage {
     pub info: PeInfo,
     pub imports: Vec<ResolvedImport>,
     pub relocations: RelocationReport,
+    tls: Option<TlsState>,
 }
 
 impl LoadedImage {
@@ -332,11 +334,7 @@ impl LoadedImage {
         // Apply final per-page protections based on section flags.
         apply_protections(&image, &info, page)?;
 
-        let context = host::build_context(
-            context_entries,
-            options.max_records,
-            registry.observer.clone(),
-        );
+        let context = host::build_context(context_entries, options.max_records, registry.clone());
         host::set_active(context.clone());
 
         Ok(Self {
@@ -346,7 +344,28 @@ impl LoadedImage {
             info,
             imports: resolved,
             relocations: RelocationReport { applied, delta },
+            tls: None,
         })
+    }
+
+    /// Initialize this image's TLS block and run its TLS callbacks for process attach.
+    ///
+    /// `teb_base` must point to a writable Windows TEB buffer whose `GS:[0x58]` is used by the
+    /// image. Must be called after `GS` points at the TEB and before the entry point.
+    pub fn setup_tls(&mut self, teb_base: u64) -> Result<Option<TlsReport>> {
+        let Some(info) = self.info.tls.clone() else {
+            return Ok(None);
+        };
+        let preferred_base = self.info.image_base;
+        let base = self.base();
+        let mapped_size = self.image.len;
+        // SAFETY: the image is mapped and host thunks are active; TEB is caller-owned and writable.
+        let (state, report) = unsafe {
+            tls::initialize(base, preferred_base, mapped_size, &info, teb_base)
+                .context("initialize image TLS")?
+        };
+        self.tls = Some(state);
+        Ok(Some(report))
     }
 
     pub fn base(&self) -> u64 {

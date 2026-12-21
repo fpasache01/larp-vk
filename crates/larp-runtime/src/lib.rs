@@ -7,6 +7,7 @@ pub mod hle_core;
 pub mod host;
 pub mod loader;
 pub mod pe;
+pub mod tls;
 pub mod win64;
 
 pub use host::{Handler, HostCall, HostCallRecord, HostContext, HostRegistry};
@@ -14,3 +15,4 @@ pub use loader::{LoadOptions, LoadedImage, RelocationReport, ResolvedImport};
 pub use pe::{
     DataDirectory, ImportedFunction, PeImage, PeInfo, Relocation, RelocationKind, Section, TlsInfo,
 };
+pub use tls::TlsReport;

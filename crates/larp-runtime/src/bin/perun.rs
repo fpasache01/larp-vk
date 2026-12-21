@@ -13,6 +13,77 @@ use std::time::{Duration, Instant};
 
 const ARCH_SET_GS: libc::c_ulong = 0x1001;
 
+extern "C" fn crash_handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *mut libc::c_void) {
+    // SAFETY: kernel supplies a valid siginfo/ucontext for SA_SIGINFO handlers; only diagnostic
+    // formatting is performed before the child exits.
+    unsafe {
+        let uc = &*(ctx as *const libc::ucontext_t);
+        let gregs = &uc.uc_mcontext.gregs;
+        let rip = gregs[libc::REG_RIP as usize] as u64;
+        let rsp = gregs[libc::REG_RSP as usize] as u64;
+        let rax = gregs[libc::REG_RAX as usize] as u64;
+        let rcx = gregs[libc::REG_RCX as usize] as u64;
+        let rdx = gregs[libc::REG_RDX as usize] as u64;
+        let addr = if info.is_null() {
+            0
+        } else {
+            (*info).si_addr() as u64
+        };
+        write_fd2(&format!(
+            "perun: signal {sig} rip={rip:#x} rsp={rsp:#x} addr={addr:#x} rax={rax:#x} rcx={rcx:#x} rdx={rdx:#x}\n"
+        ));
+        // Best-effort stack and register dump for post-mortem diagnosis without gdb.
+        let mut stack = String::from("perun: stack:");
+        for index in 0..16usize {
+            let slot = rsp.wrapping_add((index * 8) as u64);
+            if slot < 0x1000 || slot > 0x0000_7fff_ffff_ffff {
+                break;
+            }
+            let value = *(slot as *const u64);
+            stack.push_str(&format!(" +{:#x}={:#x}", index * 8, value));
+        }
+        stack.push('\n');
+        write_fd2(&stack);
+        let extended = format!(
+            "perun: regs rbx={:#x} rbp={:#x} rsi={:#x} rdi={:#x} r8={:#x} r9={:#x} r10={:#x} r11={:#x} r12={:#x} r13={:#x} r14={:#x} r15={:#x}\n",
+            gregs[libc::REG_RBX as usize] as u64,
+            gregs[libc::REG_RBP as usize] as u64,
+            gregs[libc::REG_RSI as usize] as u64,
+            gregs[libc::REG_RDI as usize] as u64,
+            gregs[libc::REG_R8 as usize] as u64,
+            gregs[libc::REG_R9 as usize] as u64,
+            gregs[libc::REG_R10 as usize] as u64,
+            gregs[libc::REG_R11 as usize] as u64,
+            gregs[libc::REG_R12 as usize] as u64,
+            gregs[libc::REG_R13 as usize] as u64,
+            gregs[libc::REG_R14 as usize] as u64,
+            gregs[libc::REG_R15 as usize] as u64,
+        );
+        write_fd2(&extended);
+        libc::_exit(128 + sig);
+    }
+}
+
+fn install_crash_handler() {
+    // SAFETY: sigaction with a valid handler function pointer and zero-initialized struct.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = crash_handler as *const () as usize;
+        action.sa_flags = libc::SA_SIGINFO;
+        libc::sigemptyset(&mut action.sa_mask);
+        for sig in [
+            libc::SIGSEGV,
+            libc::SIGBUS,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGTRAP,
+            libc::SIGABRT,
+        ] {
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
 fn usage() -> ! {
     eprintln!("usage: perun --image <path> [--max-calls N] [--timeout-secs N]");
     std::process::exit(2);
@@ -79,6 +150,7 @@ fn install_fake_teb_peb(image_base: u64) -> Result<(u64, u64)> {
 }
 
 fn run_child(path: &Path, max_calls: usize) -> ! {
+    install_crash_handler();
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -101,7 +173,7 @@ fn run_child(path: &Path, max_calls: usize) -> ! {
             unsafe { libc::_exit(0) };
         }
     });
-    let loaded = match LoadedImage::load(&bytes, &registry) {
+    let mut loaded = match LoadedImage::load(&bytes, &registry) {
         Ok(loaded) => loaded,
         Err(error) => {
             write_fd2(&format!("perun: load image: {error:#}\n"));
@@ -113,9 +185,23 @@ fn run_child(path: &Path, max_calls: usize) -> ! {
         unsafe { libc::_exit(2) };
     };
     larp_runtime::hle_core::set_image_base(loaded.base());
-    if let Err(error) = install_fake_teb_peb(loaded.base()) {
-        write_fd2(&format!("perun: {error:#}\n"));
-        unsafe { libc::_exit(2) };
+    let (teb_base, _peb_base) = match install_fake_teb_peb(loaded.base()) {
+        Ok(pointers) => pointers,
+        Err(error) => {
+            write_fd2(&format!("perun: {error:#}\n"));
+            unsafe { libc::_exit(2) };
+        }
+    };
+    match loaded.setup_tls(teb_base) {
+        Ok(Some(report)) => write_fd2(&format!(
+            "perun: tls index={} raw={} zero={} callbacks={}\n",
+            report.index, report.raw_size, report.zero_fill, report.callbacks_run
+        )),
+        Ok(None) => write_fd2("perun: tls absent\n"),
+        Err(error) => {
+            write_fd2(&format!("perun: tls setup error: {error:#}\n"));
+            unsafe { libc::_exit(2) };
+        }
     }
     write_fd2(&format!(
         "perun: mapped base={:#x} entry={entry:#x} imports={}\n",

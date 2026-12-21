@@ -1,9 +1,9 @@
 //! Host-call registry and dispatch state for imports resolved by the Linux loader.
 
-use crate::win64::WinCallFrame;
+use crate::win64::{WinCallFrame, spawn_dynamic_thunk};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Registered implementation of a host function. Inputs use the Windows x64 ABI layout and the
 /// return value is placed in `RAX`.
@@ -82,26 +82,39 @@ struct HostSlot {
 
 /// Dispatch table and call recorder installed as the active host for the loaded image.
 pub struct HostContext {
-    slots: Vec<HostSlot>,
+    slots: RwLock<Vec<HostSlot>>,
     records: Mutex<Vec<HostCallRecord>>,
     total_calls: AtomicU64,
     max_records: usize,
     observer: Option<CallObserver>,
+    registry: HostRegistry,
+    /// Resolved `module!function` name to the lazily allocated thunk address.
+    dynamic_exports: Mutex<HashMap<String, u64>>,
 }
 
 impl HostContext {
-    fn new(slots: Vec<HostSlot>, max_records: usize, observer: Option<CallObserver>) -> Self {
+    fn new(
+        slots: Vec<HostSlot>,
+        max_records: usize,
+        observer: Option<CallObserver>,
+        registry: HostRegistry,
+    ) -> Self {
         Self {
-            slots,
+            slots: RwLock::new(slots),
             records: Mutex::new(Vec::new()),
             total_calls: AtomicU64::new(0),
             max_records,
             observer,
+            registry,
+            dynamic_exports: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn slot_count(&self) -> usize {
-        self.slots.len()
+        self.slots
+            .read()
+            .map(|slots| slots.len())
+            .unwrap_or_default()
     }
 
     pub fn total_calls(&self) -> u64 {
@@ -113,11 +126,18 @@ impl HostContext {
     }
 
     fn dispatch(&self, call: &HostCall) -> u64 {
-        let slot = self.slots.get(call.thunk_index as usize);
-        let key = slot
-            .map(|s| s.key.clone())
-            .unwrap_or_else(|| "<invalid>".into());
-        let handler = slot.and_then(|s| s.handler.clone());
+        // Clone the slot handler and release the lock before invoking it: handlers such as
+        // GetProcAddress may re-enter the context to register dynamic exports.
+        let (key, handler) = self
+            .slots
+            .read()
+            .ok()
+            .and_then(|slots| {
+                slots
+                    .get(call.thunk_index as usize)
+                    .map(|slot| (slot.key.clone(), slot.handler.clone()))
+            })
+            .unwrap_or_else(|| ("<invalid>".into(), None));
         let registered = handler.is_some();
         let mut contextual = call.clone();
         contextual.key = key.clone();
@@ -141,6 +161,40 @@ impl HostContext {
             }
         }
         result
+    }
+
+    /// Resolve a dynamically looked-up export to a Win64 thunk. Returns `None` when the
+    /// registry has no handler for `module!function` or the thunk could not be allocated.
+    fn resolve_export(&self, module: &str, function: &str) -> Option<u64> {
+        let handler = self.registry.lookup(module, function)?;
+        let cache_key = HostRegistry::key(module, function);
+        let mut dynamic = self.dynamic_exports.lock().ok()?;
+        if let Some(&thunk) = dynamic.get(&cache_key) {
+            return Some(thunk);
+        }
+        let mut slots = self.slots.write().ok()?;
+        let index = u32::try_from(slots.len()).ok()?;
+        let key = format!("{module}!{function}");
+        slots.push(HostSlot {
+            key,
+            handler: Some(handler),
+        });
+        drop(slots);
+        match spawn_dynamic_thunk(index) {
+            Some(thunk) => {
+                dynamic.insert(cache_key, thunk);
+                Some(thunk)
+            }
+            None => {
+                if let Ok(mut slots) = self.slots.write() {
+                    // Only roll back if this call appended the last slot.
+                    if slots.len() == index as usize + 1 {
+                        slots.pop();
+                    }
+                }
+                None
+            }
+        }
     }
 }
 
@@ -201,13 +255,14 @@ impl HostRegistry {
 pub(crate) fn build_context(
     imports: impl IntoIterator<Item = (String, Option<Handler>)>,
     max_records: usize,
-    observer: Option<CallObserver>,
+    registry: HostRegistry,
 ) -> Arc<HostContext> {
     let slots = imports
         .into_iter()
         .map(|(key, handler)| HostSlot { key, handler })
         .collect();
-    Arc::new(HostContext::new(slots, max_records, observer))
+    let observer = registry.observer.clone();
+    Arc::new(HostContext::new(slots, max_records, observer, registry))
 }
 
 impl HostRegistry {
@@ -252,4 +307,14 @@ pub(crate) fn clear_active(context: &Arc<HostContext>) {
 pub(crate) fn dispatch_active(call: &HostCall) -> u64 {
     let context = active_slot().lock().ok().and_then(|active| active.clone());
     context.map(|context| context.dispatch(call)).unwrap_or(0)
+}
+
+/// Resolve an export looked up at runtime (for example by `GetProcAddress`) to a callable
+/// Win64 thunk bound to the active loaded-image context.
+pub(crate) fn resolve_dynamic_export(module: &str, function: &str) -> Option<u64> {
+    let context = active_slot()
+        .lock()
+        .ok()
+        .and_then(|active| active.clone())?;
+    context.resolve_export(module, function)
 }

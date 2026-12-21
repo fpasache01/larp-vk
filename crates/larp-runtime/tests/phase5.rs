@@ -334,6 +334,131 @@ fn relocates_dir64_and_executes_at_forced_base() {
     assert_eq!(result, 0x77);
 }
 
+const TLS_INDEX_RVA: u64 = 0x3040;
+const TLS_CALLBACK_RCX_RVA: u64 = 0x3048;
+const TLS_CALLBACK_RDX_RVA: u64 = 0x3050;
+const TLS_CALLBACK_FLAG_RVA: u64 = 0x3058;
+
+/// Synthetic PE32+ image with a TLS directory, one callback, and an entry point that returns
+/// the first qword of its TLS block read through `GS:[0x58]`.
+fn synthetic_tls_pe() -> Vec<u8> {
+    let mut bytes = synthetic_pe();
+    let opt = 0x98;
+    let dirs = opt + 112;
+    put_u32(&mut bytes, dirs + 9 * 8, 0x2300); // TLS directory RVA
+    put_u32(&mut bytes, dirs + 9 * 8 + 4, 40);
+
+    // Entry point: return *(u64*)(*(u64*)(GS:[0x58])). Low 32-bit form uses the TLS index.
+    #[rustfmt::skip]
+    let entry: &[u8] = &[
+        0x48, 0x83, 0xEC, 0x28,                         // sub rsp, 0x28
+        0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, // mov rax, gs:[0x58]
+        0x48, 0x8B, 0x00,                               // mov rax, [rax]
+        0x48, 0x8B, 0x00,                               // mov rax, [rax]
+        0x48, 0x83, 0xC4, 0x28,                         // add rsp, 0x28
+        0xC3,                                           // ret
+    ];
+    bytes[0x200..0x200 + entry.len()].copy_from_slice(entry);
+
+    // Callback at RVA 0x1100 records its (DllHandle, Reason) arguments and a flag in .data.
+    #[rustfmt::skip]
+    let callback: &[u8] = &[
+        0x48, 0x89, 0x0D, 0x41, 0x1F, 0x00, 0x00,       // mov [rip+0x1f41], rcx -> RVA 0x3048
+        0x48, 0x89, 0x15, 0x42, 0x1F, 0x00, 0x00,       // mov [rip+0x1f42], rdx -> RVA 0x3050
+        0xC6, 0x05, 0x43, 0x1F, 0x00, 0x00, 0x01,       // mov byte [rip+0x1f43], 1 -> RVA 0x3058
+        0xC3,                                           // ret
+    ];
+    bytes[0x300..0x300 + callback.len()].copy_from_slice(callback);
+
+    // TLS directory at RVA 0x2300, callback array at 0x2330, raw template at 0x2340.
+    put_u64(&mut bytes, 0x700, IMAGE_BASE + 0x2340);
+    put_u64(&mut bytes, 0x708, IMAGE_BASE + 0x2348);
+    put_u64(&mut bytes, 0x710, IMAGE_BASE + TLS_INDEX_RVA);
+    put_u64(&mut bytes, 0x718, IMAGE_BASE + 0x2330);
+    put_u32(&mut bytes, 0x720, 24); // SizeOfZeroFill
+    put_u32(&mut bytes, 0x724, 0);
+    put_u64(&mut bytes, 0x730, IMAGE_BASE + 0x1100);
+    put_u64(&mut bytes, 0x738, 0);
+    put_u64(&mut bytes, 0x740, 0x1122_3344_5566_7788);
+    bytes
+}
+
+struct GsGuard(u64);
+
+impl Drop for GsGuard {
+    fn drop(&mut self) {
+        // SAFETY: restores the GS base saved before the test changed it.
+        unsafe {
+            libc::syscall(0x1001 /* ARCH_SET_GS */, self.0);
+        }
+    }
+}
+
+#[test]
+fn initializes_tls_block_and_runs_callbacks() {
+    let _guard = SERIAL.lock().unwrap();
+    let bytes = synthetic_tls_pe();
+    let registry = HostRegistry::new();
+    let mut loaded = LoadedImage::load(&bytes, &registry).expect("load TLS synthetic PE");
+    assert_eq!(loaded.base(), IMAGE_BASE);
+
+    let mut teb = vec![0u8; 0x2000];
+    let teb_base = teb.as_mut_ptr() as u64;
+    let mut previous_gs = 0u64;
+    // SAFETY: reads the current thread's GS base into a valid local buffer.
+    let get_rc = unsafe {
+        libc::syscall(
+            libc::SYS_arch_prctl,
+            0x1004, /* ARCH_GET_GS */
+            &mut previous_gs as *mut u64,
+        )
+    };
+    assert_eq!(get_rc, 0, "ARCH_GET_GS failed");
+    // SAFETY: installs the test-owned TEB as this thread's GS base; restored by GsGuard.
+    let set_rc = unsafe { libc::syscall(libc::SYS_arch_prctl, 0x1001, teb_base) };
+    assert_eq!(set_rc, 0, "ARCH_SET_GS failed");
+    let _restore = GsGuard(previous_gs);
+
+    let report = loaded
+        .setup_tls(teb_base)
+        .expect("setup_tls succeeds")
+        .expect("image has TLS");
+    assert_eq!(report.index, 0);
+    assert_eq!(report.raw_size, 8);
+    assert_eq!(report.zero_fill, 24);
+    assert_eq!(report.callbacks_run, 1);
+
+    // SAFETY: offsets are within the mapped writable image.
+    unsafe {
+        let index = (loaded.base() + TLS_INDEX_RVA) as *const u32;
+        assert_eq!(index.read_unaligned(), 0);
+        let rcx = ((loaded.base() + TLS_CALLBACK_RCX_RVA) as *const u64).read_unaligned();
+        let rdx = ((loaded.base() + TLS_CALLBACK_RDX_RVA) as *const u64).read_unaligned();
+        let flag = *((loaded.base() + TLS_CALLBACK_FLAG_RVA) as *const u8);
+        assert_eq!(rcx, IMAGE_BASE);
+        assert_eq!(rdx, 1); // DLL_PROCESS_ATTACH
+        assert_eq!(flag, 1);
+    }
+
+    // SAFETY: TEB is the live test buffer; pointer chain targets the leaked TLS block.
+    let block_ptr = unsafe {
+        let array = *((teb_base + 0x58) as *const u64);
+        assert_ne!(array, 0);
+        let block = *(array as *const u64);
+        assert_ne!(block, 0);
+        let first = *(block as *const u64);
+        assert_eq!(first, 0x1122_3344_5566_7788);
+        let zero_fill = std::slice::from_raw_parts((block + 8) as *const u8, 24);
+        assert!(zero_fill.iter().all(|&b| b == 0));
+        block
+    };
+    assert_ne!(block_ptr, 0);
+
+    // SAFETY: entry only reads its TLS block via GS and returns.
+    let result = unsafe { loaded.call_entry() }.expect("call TLS entry");
+    assert_eq!(result, 0x1122_3344_5566_7788);
+}
+
 #[test]
 fn local_image_inventory_when_supplied() {
     let Some(path) = std::env::var_os("LARP_RUNTIME_IMAGE") else {

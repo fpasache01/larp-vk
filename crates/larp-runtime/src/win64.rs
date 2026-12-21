@@ -82,6 +82,18 @@ core::arch::global_asm!(
         add rsp, 0x28
         ret
     .size larp_call_win64_entry, .-larp_call_win64_entry
+
+    .globl larp_call_win64_args
+    .type larp_call_win64_args, @function
+    larp_call_win64_args:
+        sub rsp, 0x28
+        mov rax, rdi
+        mov r8, rcx
+        mov rcx, rsi
+        call rax
+        add rsp, 0x28
+        ret
+    .size larp_call_win64_args, .-larp_call_win64_args
     "#
 );
 
@@ -89,6 +101,7 @@ core::arch::global_asm!(
 unsafe extern "C" {
     fn larp_win64_dispatch();
     fn larp_call_win64_entry(func: u64) -> u64;
+    fn larp_call_win64_args(func: u64, a0: u64, a1: u64, a2: u64) -> u64;
 }
 
 /// Address of the common import-dispatch trampoline, used to assemble per-import stubs.
@@ -100,6 +113,71 @@ pub fn dispatch_address() -> u64 {
     #[cfg(not(target_arch = "x86_64"))]
     {
         0
+    }
+}
+
+/// Allocate a standalone executable page containing a dynamic import stub for `index`.
+///
+/// The stub follows the same convention as static import stubs: `r10d = index`,
+/// `r11 = larp_win64_dispatch`, `jmp r11`. Returns the stub address, or `None` if the mapping
+/// failed. The page is mapped writable, populated, then made read+execute only.
+pub(crate) fn spawn_dynamic_thunk(index: u32) -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    {
+        let dispatch = dispatch_address();
+        if dispatch == 0 {
+            return None;
+        }
+        // SAFETY: sysconf(_SC_PAGESIZE) has no preconditions.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = if page_size > 0 {
+            page_size as usize
+        } else {
+            4096
+        };
+        // SAFETY: anonymous private mapping owned by this function until published.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let mut stub = [0x90u8; 32];
+        stub[0] = 0x41; // mov r10d, imm32
+        stub[1] = 0xBA;
+        stub[2..6].copy_from_slice(&index.to_le_bytes());
+        stub[6] = 0x49; // mov r11, imm64
+        stub[7] = 0xBB;
+        stub[8..16].copy_from_slice(&dispatch.to_le_bytes());
+        stub[16] = 0x41; // jmp r11
+        stub[17] = 0xFF;
+        stub[18] = 0xE3;
+        // SAFETY: mapping is writable and at least a page long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), ptr.cast::<u8>(), stub.len());
+        }
+        // SAFETY: publishes the stub page as executable only.
+        let rc = unsafe { libc::mprotect(ptr, page_size, libc::PROT_READ | libc::PROT_EXEC) };
+        if rc != 0 {
+            // SAFETY: unmap the failed page before returning.
+            unsafe {
+                libc::munmap(ptr, page_size);
+            }
+            return None;
+        }
+        Some(ptr as u64)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+    {
+        let _ = index;
+        None
     }
 }
 
@@ -118,6 +196,23 @@ pub unsafe fn call_entry_win64(entry: u64) -> u64 {
     {
         let _ = entry;
         panic!("Win64 entry bridge requires x86-64");
+    }
+}
+
+/// Call a Windows x64 function with three integer arguments from Rust (System V) code.
+///
+/// # Safety
+/// The address must point to executable Windows x64 code accepting `(RCX, RDX, R8)`.
+pub unsafe fn call_win64_args(func: u64, a0: u64, a1: u64, a2: u64) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: caller guarantees `func` is executable Win64 code.
+        unsafe { larp_call_win64_args(func, a0, a1, a2) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (func, a0, a1, a2);
+        panic!("Win64 argument bridge requires x86-64");
     }
 }
 

@@ -24,7 +24,7 @@ No proprietary binaries, shaders, textures, saves, captures, or derived assets a
 - Type-separated bindless descriptor heap (sets 0–5), push constants, dynamic offsets, indirect dispatch, and persisted driver pipeline cache
 - Task/mesh pipeline support and an `LVKT` v2 frame/command trace format with offline Vulkan replay
 - Exact cross-GPU replay verification: identical output on AMD RADV and NVIDIA Vulkan
-- Phase 5 runtime foundation (`larp-runtime`): bounds-checked PE32+ parser, Linux `mmap` loader with DIR64 relocations, per-import Win64 ABI thunks, a host-service registry with minimal core/CRT HLE stubs, and forked timeout-guarded entry probing
+- Phase 5 runtime foundation (`larp-runtime`): bounds-checked PE32+ parser, Linux `mmap` loader with DIR64 relocations, per-import Win64 ABI thunks, dynamic `GetProcAddress` export thunks, TLS template/initialization and callbacks, a host-service registry with core/CRT HLE startup services, and forked timeout-guarded entry probing that reaches the runtime main loop
 
 ## Tested GPUs
 
@@ -113,7 +113,7 @@ The `larp-vk` crate is split into focused modules:
 | 2 — Resources, formats, barriers | complete | Allocator, BC/depth/compute tests, memory budgets, validation clean |
 | 3 — Shader bridge + reflection | complete | DXIL→SPIR-V, cache, validation, reflection, exact pattern render |
 | 4 — Descriptors, pipelines, replay | complete | Bindless heap, push constants, indirect, task/mesh, `LVKT` v2, exact oracle replay |
-| 5 — Runtime integration | in progress | Linux PE loader + Win64 ABI thunks + minimal HLE core/CRT startup services verified on synthetic and local images; backend-neutral GPU seam, TLS/SEH, and full HLE modules next |
+| 5 — Runtime integration | in progress | Linux PE loader + Win64 ABI thunks + TLS + dynamic export thunks + module registry + minimal core/CRT startup HLE verified on synthetic fixtures and a local image; probe passes CRT init into the runtime loop; backend-neutral GPU seam, threads/SEH, and broader HLE modules next |
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for detailed phase notes and the migration roadmap.
 
