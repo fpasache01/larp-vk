@@ -11,10 +11,22 @@ pub type Handler = Arc<dyn Fn(&HostCall) -> u64 + Send + Sync>;
 /// Optional observer invoked after every host call (handled or fallback).
 pub type CallObserver = Arc<dyn Fn(&HostCall, bool, u64) + Send + Sync>;
 
+/// Current guest thread id: the TEB client-id thread field when a TEB is installed on this
+/// thread, falling back to the OS thread id on plain host threads.
+fn current_tid() -> u32 {
+    crate::teb::current_thread_id().unwrap_or_else(|| {
+        // SAFETY: SYS_gettid has no preconditions.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        if tid > 0 { tid as u32 } else { 0 }
+    })
+}
+
 /// Snapshot of one Windows x64 call into a host thunk.
 #[derive(Debug, Clone)]
 pub struct HostCall {
     pub thunk_index: u32,
+    /// Guest thread id of the calling thread, captured at call entry.
+    pub tid: u32,
     /// Import key (`module!function`) supplied by the dispatch table.
     pub key: String,
     pub rcx: u64,
@@ -31,6 +43,7 @@ impl HostCall {
     pub fn from_frame(thunk_index: u32, frame: &WinCallFrame) -> Self {
         Self {
             thunk_index,
+            tid: current_tid(),
             key: String::new(),
             rcx: frame.rcx,
             rdx: frame.rdx,
@@ -90,6 +103,8 @@ impl HostCall {
 pub struct HostCallRecord {
     pub thunk_index: u32,
     pub key: String,
+    /// Guest thread id captured at dispatch time.
+    pub tid: u32,
     pub args: [u64; 4],
     pub registered: bool,
     pub returned: u64,
@@ -159,8 +174,12 @@ impl HostContext {
             })
             .unwrap_or_else(|| ("<invalid>".into(), None));
         let registered = handler.is_some();
+        // Capture thread attribution at dispatch time so the handler, observer, and record all
+        // agree on the dispatching guest thread even if the call was constructed elsewhere.
+        let tid = current_tid();
         let mut contextual = call.clone();
         contextual.key = key.clone();
+        contextual.tid = tid;
         let result = match handler {
             Some(handler) => handler(&contextual),
             None => 0,
@@ -174,6 +193,7 @@ impl HostContext {
                 records.push(HostCallRecord {
                     thunk_index: call.thunk_index,
                     key,
+                    tid,
                     args: call.int_args4(),
                     registered,
                     returned: result,

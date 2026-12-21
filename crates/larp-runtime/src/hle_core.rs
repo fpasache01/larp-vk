@@ -1341,8 +1341,12 @@ fn build_synthetic_com(module: &str, prefix: &str, slots: usize) -> u64 {
     }
     let vtable = Box::leak(vtable);
     let vtable_ptr = vtable.as_ptr() as u64;
-    let object: &'static mut u64 = Box::leak(Box::new(vtable_ptr));
-    object as *mut u64 as u64
+    // Back the object with a zeroed 4 KiB block (vtable pointer at +0): guest code reads
+    // and writes fields well past the first qword (e.g. +0x18 flags, +0x68 slots).
+    let mut object = vec![0u64; 512].into_boxed_slice();
+    object[0] = vtable_ptr;
+    let object = Box::leak(object);
+    object.as_mut_ptr() as u64
 }
 
 /// Build (once) a synthetic COM object for `xgameruntime.dll!QueryApiImpl`.
@@ -1425,10 +1429,13 @@ fn xbox_bvh_builder_vtable() -> u64 {
 }
 
 /// Allocate a fresh synthetic D3D12 child object referencing the shared child vtable.
+/// Backed by a zeroed 4 KiB block for the same reason as `build_synthetic_com` objects.
 fn new_d3d12_child() -> u64 {
     let vtable_ptr = d3d12_child_vtable();
-    let object: &'static mut u64 = Box::leak(Box::new(vtable_ptr));
-    object as *mut u64 as u64
+    let mut object = vec![0u64; 512].into_boxed_slice();
+    object[0] = vtable_ptr;
+    let object = Box::leak(object);
+    object.as_mut_ptr() as u64
 }
 
 /// Most recent in-reservation base passed to `D3D12Device#method15`. The guest registers an
@@ -4784,6 +4791,29 @@ pub fn install_core(registry: &mut HostRegistry) {
         let name = format!("DStorageGetFactory#method{index}");
         registry.register("XCRDAPI.dll", &name, move |_| 0);
     }
+    // Factory creation slots observed in guest sdsm wrappers: out-pointer in R9 (slots
+    // 10 and 4) or stack arg5 (slot 5). S_OK with nothing written leaves the caller's
+    // object field null, dereferenced hundreds of calls later.
+    for slot in [4usize, 10] {
+        let name = format!("DStorageGetFactory#method{slot}");
+        registry.register("XCRDAPI.dll", &name, |call| {
+            let out = call.r9;
+            if out == 0 || !try_write_range(out, 8) {
+                return 0x8000_4003; // E_POINTER
+            }
+            write_u64(out, new_d3d12_child());
+            0
+        });
+    }
+    registry.register("XCRDAPI.dll", "DStorageGetFactory#method5", |call| {
+        // SAFETY: ABI-compliant callers pass the out pointer as the fifth (stack) argument.
+        let out = unsafe { call.int_arg(4) };
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
+        0
+    });
     for module in ["api-ms-win-core-processtopology-l1-1-0.dll", "kernel32.dll"] {
         registry.register(module, "GetThreadGroupAffinity", |call| {
             if call.rdx != 0 {

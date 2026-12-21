@@ -166,8 +166,8 @@ fn run_child(path: &Path, max_calls: usize) -> ! {
         let index = calls_for_observer.fetch_add(1, Ordering::SeqCst) + 1;
         let args = call.int_args4();
         write_fd2(&format!(
-            "host-call[{index}]: {} rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x} registered={} result={:#x}\n",
-            call.key, args[0], args[1], args[2], args[3], registered, result
+            "host-call[{index}]: tid={:#x} {} rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x} registered={} result={:#x}\n",
+            call.tid, call.key, args[0], args[1], args[2], args[3], registered, result
         ));
         if index >= max_calls {
             unsafe { libc::_exit(0) };

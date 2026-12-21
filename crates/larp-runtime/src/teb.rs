@@ -13,6 +13,7 @@ const TEB_CLIENT_ID_PROCESS_OFFSET: usize = 0x40;
 const TEB_CLIENT_ID_THREAD_OFFSET: usize = 0x48;
 const TEB_PEB_OFFSET: usize = 0x60;
 const ARCH_SET_GS: libc::c_ulong = 0x1001;
+const ARCH_GET_GS: libc::c_ulong = 0x1004;
 
 /// Owned synthetic TEB for a spawned guest thread.
 pub struct ThreadTeb {
@@ -101,9 +102,19 @@ pub fn current_peb() -> u64 {
 }
 
 /// Read the current thread's client-id thread field (`GS:[0x48]`).
+///
+/// Returns `None` when no TEB is installed on the calling thread (GS base 0, as on plain host
+/// threads): a GS-relative read there would fault, so such threads have no guest thread id.
 pub fn current_thread_id() -> Option<u32> {
     #[cfg(target_arch = "x86_64")]
     {
+        let mut gs_base: u64 = 0;
+        // SAFETY: ARCH_GET_GS writes the calling thread's GS base to the supplied pointer.
+        let rc =
+            unsafe { libc::syscall(libc::SYS_arch_prctl, ARCH_GET_GS, &mut gs_base as *mut u64) };
+        if rc != 0 || gs_base == 0 {
+            return None;
+        }
         let value: u64;
         // SAFETY: reads a naturally aligned pointer-sized field from the active GS segment only.
         unsafe {
