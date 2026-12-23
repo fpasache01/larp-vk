@@ -7,7 +7,7 @@
 use crate::host::{HostCall, HostRegistry, resolve_dynamic_export};
 use crate::teb;
 use crate::win64::{call_entry_win64, call_win64_args};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -1242,6 +1242,11 @@ fn create_guest_thread(
             // SAFETY: the image's thread start routine uses the Windows x64 ABI with one
             // parameter; the image and host thunks stay mapped for the process lifetime.
             let exit_code = unsafe { call_win64_args(start, parameter, 0, 0) } as u32;
+            if let Some(tls_state) = _tls_state.as_ref() {
+                // SAFETY: the image and host thunks are still mapped and GS points at this
+                // thread's TEB; Windows runs TLS callbacks with DLL_THREAD_DETACH on exit.
+                unsafe { tls_state.run_thread_detach() };
+            }
             object_for_thread.finish(exit_code);
             drop(_tls_state);
             // Detach GS before the TEB buffer is dropped with this closure.
@@ -1435,13 +1440,141 @@ fn new_d3d12_child() -> u64 {
     let mut object = vec![0u64; 512].into_boxed_slice();
     object[0] = vtable_ptr;
     let object = Box::leak(object);
-    object.as_mut_ptr() as u64
+    let address = object.as_mut_ptr() as u64;
+    if let Ok(mut refs) = d3d12_child_refs().lock() {
+        refs.insert(address, 1);
+    }
+    address
 }
 
-/// Most recent in-reservation base passed to `D3D12Device#method15`. The guest registers an
-/// XMem sub-range base there and later expects child slot 9 (`GetGPUVirtualAddress`-like)
-/// to return exactly that address (Xbox unified memory: GPU VA == CPU VA).
-static D3D12_REGISTERED_BASE: AtomicU64 = AtomicU64::new(0);
+/// Synthetic child objects whose slot 9 reports the unified-memory GPU VA (resources created
+/// by device slot 14). Other children are COM/HRESULT-style interfaces whose slot 9 result
+/// is tested as a 32-bit HRESULT (`eax >= 0`), so they must report 0 rather than a VA whose
+/// low dword can have the sign bit set.
+fn d3d12_gpu_va_children() -> &'static Mutex<HashSet<u64>> {
+    static GPU_VA: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+    GPU_VA.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn new_d3d12_child_kind(gpu_va: bool) -> u64 {
+    let address = new_d3d12_child();
+    if gpu_va {
+        d3d12_gpu_va_children()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(address);
+    }
+    address
+}
+
+fn d3d12_child_has_gpu_va(object: u64) -> bool {
+    d3d12_gpu_va_children()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&object)
+}
+
+fn d3d12_child_refs() -> &'static Mutex<HashMap<u64, u32>> {
+    static REFS: OnceLock<Mutex<HashMap<u64, u32>>> = OnceLock::new();
+    REFS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn d3d12_child_add_ref(object: u64) -> u64 {
+    if object == 0 {
+        return 0;
+    }
+    let mut refs = d3d12_child_refs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let count = refs.entry(object).or_insert(1);
+    *count = count.saturating_add(1);
+    *count as u64
+}
+
+fn d3d12_child_release(object: u64) -> u64 {
+    if object == 0 {
+        return 0;
+    }
+    let mut refs = d3d12_child_refs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let count = refs.entry(object).or_insert(1);
+    *count = count.saturating_sub(1);
+    *count as u64
+}
+
+/// Element stride reported by `D3D12Device#method15` for a resource category. The guest
+/// multiplies element counts by this value to size its unified-memory slices, uses it as the
+/// node stride of the per-category pools, and stores `0x1688` itself as the size of a main
+/// resource descriptor, so category 0 must be exactly `0x1688`. Other categories only need to
+/// be large enough for their node objects and non-overlapping.
+fn d3d12_type_stride(kind: u64) -> u64 {
+    match kind {
+        0 => 0x1688,
+        _ => 0x1000,
+    }
+}
+
+/// GPU virtual address assigned to each resource child created through device slot 14.
+fn d3d12_child_gpu_vas() -> &'static Mutex<HashMap<u64, u64>> {
+    static BASES: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
+    BASES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Bump cursor for synthetic GPU VAs inside the guest's unified-memory reservation.
+static D3D12_GPU_VA_CURSOR: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Explicit base requested by the guest for the next slot-14 resource child. The guest
+    /// passes an XMem sub-range base to slot 15 and then expects child slot 9 to return it.
+    static D3D12_PENDING_BASE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Read a guest value after checking the address is inside a writable (hence readable) run.
+fn read_guest_u64(address: u64) -> Option<u64> {
+    if address == 0 || !try_write_range(address, 8) {
+        return None;
+    }
+    // SAFETY: the range check above confirms the address belongs to a mapped writable run.
+    Some(unsafe { (address as *const u64).read_unaligned() })
+}
+
+fn read_guest_u32(address: u64) -> Option<u32> {
+    if address == 0 || !try_write_range(address, 4) {
+        return None;
+    }
+    // SAFETY: the range check above confirms the address belongs to a mapped writable run.
+    Some(unsafe { (address as *const u32).read_unaligned() })
+}
+
+/// Reserve `size` bytes of GPU VA from the unified-memory reservation. The guest's arena
+/// setup records the end of its two CPU-visible regions at `0x1475df138`; the descriptor /
+/// alignment region after it is otherwise untouched by the synthetic paths, so bump from
+/// there. Returns 0 when the reservation is not set up yet.
+fn allocate_d3d12_gpu_va(size: u64) -> u64 {
+    let start = read_guest_u64(0x1475df138).unwrap_or(0);
+    if start == 0 {
+        return 0;
+    }
+    let size = size.max(0x1000).saturating_add(0xfff) & !0xfff;
+    let mut cursor = D3D12_GPU_VA_CURSOR.load(Ordering::Relaxed);
+    if cursor == 0 {
+        let _ = D3D12_GPU_VA_CURSOR.compare_exchange(0, start, Ordering::SeqCst, Ordering::Relaxed);
+        cursor = D3D12_GPU_VA_CURSOR.load(Ordering::Relaxed);
+    }
+    loop {
+        let next = cursor.saturating_add(size);
+        match D3D12_GPU_VA_CURSOR.compare_exchange(
+            cursor,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return cursor,
+            Err(observed) => cursor = observed,
+        }
+    }
+}
 
 /// Emulate the XS-side descriptor-heap bump. The guest registers a heap struct
 /// `{used, capacity}` (capacity 0x4000000 or 0x5200000) on its stack and later asserts
@@ -4948,10 +5081,10 @@ pub fn install_core(registry: &mut HostRegistry) {
         write_u64(out, new_d3d12_child());
         0
     });
-    // Slot 15 is called as `(this, 0)` at bring-up and its return value scales the guest's
-    // texture-dimension arithmetic (node-count-like); report a single node/GPU. It is also
-    // called with `(this, node, basePtr, size)` for XMem sub-ranges: remember an in-reservation
-    // base so child slot 9 can report it back as the unified-memory GPU VA.
+    // Slot 15 reports the element stride of a resource category (the guest multiplies counts
+    // by it to size unified-memory slices and uses it as pool node stride). When called with
+    // an XMem sub-range base it also registers that base for the next slot-14 child, which the
+    // guest expects child slot 9 to report back (Xbox unified memory: GPU VA == CPU VA).
     registry.register("d3d12_xs.dll", "D3D12Device#method15", |call| {
         if call.r8 != 0 && call.r9 != 0 {
             let inside = virtual_allocations().lock().map_or(false, |allocs| {
@@ -4960,18 +5093,33 @@ pub fn install_core(registry: &mut HostRegistry) {
                     .any(|(&base, &len)| call.r8 >= base && call.r8 < base.saturating_add(len))
             });
             if inside {
-                D3D12_REGISTERED_BASE.store(call.r8, Ordering::Relaxed);
+                D3D12_PENDING_BASE.with(|pending| pending.set(call.r8));
             }
         }
-        1
+        d3d12_type_stride(call.rdx)
     });
-    // Slot 14 follows the same `(desc, riid, void** out)` creation shape as slots 9/48.
+    // Slot 14 follows the same `(desc, riid, void** out)` creation shape as slots 9/48. The
+    // descriptor at RDX is `{type, count, flag, 1}` and sizes the GPU VA range of the resource.
     registry.register("d3d12_xs.dll", "D3D12Device#method14", |call| {
         let out = call.r9;
         if out == 0 || !try_write_range(out, 8) {
             return 0x8000_4003; // E_POINTER
         }
-        write_u64(out, new_d3d12_child());
+        let kind = read_guest_u32(call.rdx).unwrap_or(0) as u64;
+        let count = read_guest_u32(call.rdx.wrapping_add(4)).unwrap_or(1) as u64;
+        let size = d3d12_type_stride(kind).saturating_mul(count.max(1));
+        let explicit = D3D12_PENDING_BASE.with(|pending| pending.replace(0));
+        let base = if explicit != 0 {
+            explicit
+        } else {
+            allocate_d3d12_gpu_va(size)
+        };
+        let child = new_d3d12_child_kind(true);
+        d3d12_child_gpu_vas()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(child, base);
+        write_u64(out, child);
         0
     });
     // Slot 20 is the guest's per-item slot allocation: the real XS side advances the
@@ -4988,6 +5136,49 @@ pub fn install_core(registry: &mut HostRegistry) {
         }
         write_u64(call.rcx, 0x1000);
         write_u64(call.rcx.wrapping_add(8), 0x1000);
+        0
+    });
+    // Slot 108 is the texture-computer side's allocation-info query: same 16-byte
+    // `{SizeInBytes, Alignment}` layout as slot 25 (out struct in RCX). The guest asserts
+    // the high dword of SizeInBytes is zero and Alignment is 0x1000.
+    registry.register("d3d12_xs.dll", "D3D12Device#method108", |call| {
+        if call.rcx == 0 || !try_write_range(call.rcx, 16) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(call.rcx, 0x10_0000);
+        write_u64(call.rcx.wrapping_add(8), 0x1000);
+        0
+    });
+    // Slot 67 materializes the object cached at a map entry: `(this, entryValue, riid,
+    // void** out)` with out in R9. The guest stores the result next to the cache entry and
+    // dereferences it on later lookups, so it must be a real object.
+    registry.register("d3d12_xs.dll", "D3D12Device#method67", |call| {
+        let out = call.r9;
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
+        0
+    });
+    // Slot 55 creates an interned object (pipeline state / cached resource): `(this, key,
+    // count, descs, staticDesc, void** out)`. The out pointer is the sixth argument (stack
+    // slot after the static descriptor). The guest stores the returned pointer in its
+    // interning table and AddRefs it later.
+    registry.register("d3d12_xs.dll", "D3D12Device#method55", |call| {
+        // SAFETY: ABI-compliant callers pass the out pointer as the sixth (stack) argument
+        // (index 5: entry_rsp + 0x30, after the fifth argument blob at entry_rsp + 0x28).
+        let out = unsafe { call.int_arg(5) };
+        if out == 0 || !try_write_range(out, 8) {
+            return 0x8000_4003; // E_POINTER
+        }
+        write_u64(out, new_d3d12_child());
+        0
+    });
+    // Slot 18 (GPU clock/timestamp query): writes a u64 value to the `out` pointer in RDX.
+    registry.register("d3d12_xs.dll", "D3D12Device#method18", |call| {
+        if call.rdx != 0 && try_write_range(call.rdx, 8) {
+            write_u64(call.rdx, monotonic_counter());
+        }
         0
     });
     // Slot 39 (CreateQueryHeap): `(desc, riid, void** out)` with out in R9.
@@ -5046,17 +5237,44 @@ pub fn install_core(registry: &mut HostRegistry) {
         }
         0x8000_4002 // E_NOINTERFACE
     });
-    registry.register("d3d12_xs.dll", "D3D12Child#method1", |_| 1); // AddRef
-    registry.register("d3d12_xs.dll", "D3D12Child#method2", |_| 1); // Release
+    registry.register("d3d12_xs.dll", "D3D12Child#method1", |call| {
+        d3d12_child_add_ref(call.rcx)
+    }); // AddRef
+    registry.register("d3d12_xs.dll", "D3D12Child#method2", |call| {
+        d3d12_child_release(call.rcx)
+    }); // Release
     for index in 3..D3D12_CHILD_SLOTS {
         let name = format!("D3D12Child#method{index}");
         registry.register("d3d12_xs.dll", &name, move |_| 0);
     }
-    // Child slot 9 (`GetGPUVirtualAddress`-like): report the base the guest registered via
-    // device slot 15 so its unified-memory equality check passes; other call sites only
-    // require a non-negative result.
-    registry.register("d3d12_xs.dll", "D3D12Child#method9", |_| {
-        D3D12_REGISTERED_BASE.load(Ordering::Relaxed)
+    // DirectStorage status arrays (`IDStorageStatusArrayX`) and queues share the synthetic
+    // child vtable: slot 3 is `IsComplete(index)` on the status array (bool) and
+    // `EnqueueRequest` on the queue (void). Reporting "complete" satisfies the status poll
+    // and is ignored by the enqueue. Without this the worker spins forever after Submit.
+    registry.register("d3d12_xs.dll", "D3D12Child#method3", |_| 1);
+    // Child slot 3 (`IsComplete` / `EnqueueRequest`), see comment below.
+    registry.register("d3d12_xs.dll", "D3D12Child#method18", |call| {
+        if call.rdx != 0 && try_write_range(call.rdx, 8) {
+            write_u64(call.rdx, monotonic_counter() / 10);
+        }
+        0
+    });
+    // Child slot 9 (`GetGPUVirtualAddress`-like): resource children created via device slot 14
+    // report the GPU VA assigned to them (the explicitly registered XMem base when the guest
+    // supplied one, otherwise a fresh slice of the unified-memory reservation). Other children
+    // are COM interfaces whose slot 9 result is HRESULT-checked as a signed 32-bit value, so
+    // they must return a non-negative HRESULT (0).
+    registry.register("d3d12_xs.dll", "D3D12Child#method9", |call| {
+        if d3d12_child_has_gpu_va(call.rcx) {
+            d3d12_child_gpu_vas()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(&call.rcx)
+                .copied()
+                .unwrap_or(0)
+        } else {
+            0
+        }
     });
     // XboxBvhBuilder constructor `(this, device, bool)`: install the synthetic vtable into
     // the caller-allocated object and return `this`, as an MSVC ctor does.

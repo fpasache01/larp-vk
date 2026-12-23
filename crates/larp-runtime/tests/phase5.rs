@@ -478,6 +478,38 @@ fn initializes_tls_block_and_runs_callbacks() {
     // SAFETY: entry only reads its TLS block via GS and returns.
     let result = unsafe { loaded.call_entry() }.expect("call TLS entry");
     assert_eq!(result, 0x1122_3344_5566_7788);
+
+    // A thread created later gets a fresh copy of the TLS block and a DLL_THREAD_ATTACH
+    // callback before its start routine runs.
+    let mut teb2 = vec![0u8; 0x2000];
+    let teb2_base = teb2.as_mut_ptr() as u64;
+    // SAFETY: teb2 is a live writable TEB-sized buffer.
+    let state = unsafe { larp_runtime::tls::initialize_thread(teb2_base) }
+        .expect("initialize thread TLS")
+        .expect("image has TLS");
+    // SAFETY: offsets are within the mapped writable image.
+    unsafe {
+        let rdx = ((loaded.base() + TLS_CALLBACK_RDX_RVA) as *const u64).read_unaligned();
+        assert_eq!(rdx, 2); // DLL_THREAD_ATTACH
+        let flag = *((loaded.base() + TLS_CALLBACK_FLAG_RVA) as *const u8);
+        assert_eq!(flag, 1);
+    }
+    // SAFETY: TEB2 is the live test buffer; pointer chain targets the leaked thread TLS block.
+    unsafe {
+        let array = *((teb2_base + 0x58) as *const u64);
+        assert_ne!(array, 0);
+        let block = *(array as *const u64);
+        assert_ne!(block, 0);
+        assert_ne!(block, block_ptr);
+        assert_eq!(*(block as *const u64), 0x1122_3344_5566_7788);
+    }
+    // SAFETY: the image and thunks are still live and the callback only records its arguments.
+    unsafe { state.run_thread_detach() };
+    // SAFETY: offsets are within the mapped writable image.
+    unsafe {
+        let rdx = ((loaded.base() + TLS_CALLBACK_RDX_RVA) as *const u64).read_unaligned();
+        assert_eq!(rdx, 3); // DLL_THREAD_DETACH
+    }
 }
 
 #[test]

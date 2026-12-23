@@ -16,6 +16,8 @@ pub const TEB_TLS_POINTER_OFFSET: usize = 0x58;
 pub const MAX_TLS_MODULES: usize = 64;
 const MAX_TLS_CALLBACKS: usize = 64;
 const DLL_PROCESS_ATTACH: u32 = 1;
+const DLL_THREAD_ATTACH: u32 = 2;
+const DLL_THREAD_DETACH: u32 = 3;
 
 /// Backing storage keeping the TLS pointer array and this module's TLS block alive.
 pub struct TlsState {
@@ -27,12 +29,34 @@ pub struct TlsState {
 pub struct ThreadTlsState {
     _array: Box<[u64]>,
     _block: Box<[u8]>,
+    image_base: u64,
+    callbacks: Vec<u64>,
+}
+
+impl ThreadTlsState {
+    /// Invoke the image's TLS callbacks for thread detach.
+    ///
+    /// # Safety
+    /// The host thunks and mapped image must remain live, and the current thread must still
+    /// have the TEB/GS state it had while running guest code.
+    pub unsafe fn run_thread_detach(&self) {
+        // SAFETY: callback addresses were validated inside the mapped image during
+        // [`initialize`], and the Windows x64 TLS callback ABI is
+        // `void NTAPI callback(PVOID DllHandle, DWORD Reason, PVOID Reserved)`.
+        for &callback in &self.callbacks {
+            let _ = unsafe {
+                call_win64_args(callback, self.image_base, u64::from(DLL_THREAD_DETACH), 0)
+            };
+        }
+    }
 }
 
 #[derive(Clone)]
 struct TlsTemplate {
     raw: Vec<u8>,
     zero_fill: usize,
+    image_base: u64,
+    callbacks: Vec<u64>,
 }
 
 fn template_slot() -> &'static Mutex<Option<TlsTemplate>> {
@@ -43,9 +67,9 @@ fn template_slot() -> &'static Mutex<Option<TlsTemplate>> {
 /// Initialize TLS for a newly created thread from the template captured for the loaded image.
 ///
 /// Allocates a fresh TLS block and per-thread pointer array, copies the raw template, zero-fills
-/// the remainder, and writes the array pointer to `teb_base + 0x58`. Returns `Ok(None)` when the
-/// loaded image has no TLS directory. The caller must keep the returned state alive for the
-/// thread's lifetime.
+/// the remainder, writes the array pointer to `teb_base + 0x58`, and then invokes the image's TLS
+/// callbacks with `DLL_THREAD_ATTACH`. Returns `Ok(None)` when the loaded image has no TLS
+/// directory. The caller must keep the returned state alive for the thread's lifetime.
 ///
 /// # Safety
 /// `teb_base` must point to a writable TEB-sized buffer owned by the current thread.
@@ -76,9 +100,23 @@ pub unsafe fn initialize_thread(teb_base: u64) -> Result<Option<ThreadTlsState>>
         ((teb_base as *mut u8).add(TEB_TLS_POINTER_OFFSET) as *mut u64)
             .write_unaligned(array.as_ptr() as u64);
     }
+    // SAFETY: the array and TEB pointer are installed above; the callbacks were validated
+    // inside the mapped image during process TLS initialization.
+    unsafe {
+        for &callback in &template.callbacks {
+            let _ = call_win64_args(
+                callback,
+                template.image_base,
+                u64::from(DLL_THREAD_ATTACH),
+                0,
+            );
+        }
+    }
     Ok(Some(ThreadTlsState {
         _array: array,
         _block: block,
+        image_base: template.image_base,
+        callbacks: template.callbacks,
     }))
 }
 
@@ -143,13 +181,6 @@ pub unsafe fn initialize(
             std::ptr::copy_nonoverlapping(raw_start as *const u8, block.as_mut_ptr(), raw_size);
         }
     }
-    // Capture the template so threads created later by the image get their own TLS block copies.
-    if let Ok(mut slot) = template_slot().lock() {
-        *slot = Some(TlsTemplate {
-            raw: block[..raw_size].to_vec(),
-            zero_fill: zero_fill as usize,
-        });
-    }
     let block_ptr = block.as_mut_ptr() as u64;
 
     let mut array = vec![0u64; MAX_TLS_MODULES].into_boxed_slice();
@@ -176,6 +207,7 @@ pub unsafe fn initialize(
     }
 
     let mut callbacks_run = 0usize;
+    let mut callbacks = Vec::new();
     let callbacks_va = reloc(info.address_of_callbacks);
     if callbacks_va != 0 {
         let image_end = base
@@ -197,6 +229,7 @@ pub unsafe fn initialize(
             if callback == 0 {
                 break;
             }
+            callbacks.push(callback);
             // SAFETY: Windows x64 TLS callback signature is
             // `void NTAPI callback(PVOID DllHandle, DWORD Reason, PVOID Reserved)`.
             unsafe {
@@ -204,6 +237,17 @@ pub unsafe fn initialize(
             }
             callbacks_run += 1;
         }
+    }
+
+    // Capture the template so threads created later by the image get their own TLS block copies
+    // and run the same callbacks for thread attach/detach.
+    if let Ok(mut slot) = template_slot().lock() {
+        *slot = Some(TlsTemplate {
+            raw: block[..raw_size].to_vec(),
+            zero_fill: zero_fill as usize,
+            image_base: base,
+            callbacks,
+        });
     }
 
     Ok((

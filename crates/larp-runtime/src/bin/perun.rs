@@ -34,7 +34,7 @@ extern "C" fn crash_handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *
         ));
         // Best-effort stack and register dump for post-mortem diagnosis without gdb.
         let mut stack = String::from("perun: stack:");
-        for index in 0..16usize {
+        for index in 0..96usize {
             let slot = rsp.wrapping_add((index * 8) as u64);
             if slot < 0x1000 || slot > 0x0000_7fff_ffff_ffff {
                 break;
@@ -60,6 +60,96 @@ extern "C" fn crash_handler(sig: libc::c_int, info: *mut libc::siginfo_t, ctx: *
             gregs[libc::REG_R15 as usize] as u64,
         );
         write_fd2(&extended);
+        // Temporary post-mortem dump of the arena/pool globals.
+        let u32_at =
+            |address: u64| -> u32 { unsafe { std::ptr::read_unaligned(address as *const u32) } };
+        let u64_at =
+            |address: u64| -> u64 { unsafe { std::ptr::read_unaligned(address as *const u64) } };
+        write_fd2(&format!(
+            "perun: globals g1={:#x} g2={:#x} g3={:#x} m14={:#x} m15={:#x}\n",
+            u32_at(0x14a94393c),
+            u32_at(0x14a943940),
+            u32_at(0x14a943944),
+            u32_at(0x14a943914),
+            u32_at(0x14a943910),
+        ));
+        for (index, base) in [
+            0x1475e7378u64,
+            0x1475e73c0,
+            0x1475e7408,
+            0x1475e7450,
+            0x1475e7498,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut line = format!("perun: ctx{index} {base:#x}:");
+            for offset in (0..0x48).step_by(8) {
+                line.push_str(&format!(" +{offset:#x}={:#x}", u64_at(base + offset)));
+            }
+            line.push('\n');
+            write_fd2(&line);
+        }
+        write_fd2(&format!(
+            "perun: pool e0={:#x} e8={:#x} f0={:#x} f8={:#x} 500={:#x} 520={:#x} 538={:#x}\n",
+            u64_at(0x1475e74e0),
+            u64_at(0x1475e74e8),
+            u64_at(0x1475e74f0),
+            u64_at(0x1475e74f8),
+            u64_at(0x1475e7500),
+            u64_at(0x1475e7520),
+            u64_at(0x1475e7538),
+        ));
+        // Temporary post-mortem dump of the guest hash-map lookup state: entry in R12 and
+        // the map object (base = RSI - 0x2c8, the lock word lives at +0x2c8).
+        let readable = |address: u64| address >= 0x1000 && address < 0x0000_7fff_ffff_ffff;
+        let r12 = gregs[libc::REG_R12 as usize] as u64;
+        if readable(r12) {
+            let mut line = format!("perun: entry {r12:#x}:");
+            for offset in (0..0x48).step_by(8) {
+                line.push_str(&format!(" +{offset:#x}={:#x}", u64_at(r12 + offset)));
+            }
+            line.push('\n');
+            write_fd2(&line);
+        }
+        let map_base = (gregs[libc::REG_RSI as usize] as u64).wrapping_sub(0x2c8);
+        if readable(map_base) {
+            let mut line = format!("perun: map {map_base:#x}:");
+            for offset in [
+                0x60u64, 0x68, 0x70, 0x78, 0x80, 0x88, 0x90, 0x98, 0x2c8, 0x2d0,
+            ] {
+                line.push_str(&format!(" +{offset:#x}={:#x}", u64_at(map_base + offset)));
+            }
+            line.push('\n');
+            write_fd2(&line);
+            let hash = gregs[libc::REG_RDX as usize] as u64;
+            let mask = u64_at(map_base + 0x90);
+            let buckets = u64_at(map_base + 0x78);
+            let bucket = buckets.wrapping_add((hash & mask).wrapping_mul(16));
+            if readable(bucket) {
+                write_fd2(&format!(
+                    "perun: bucket {bucket:#x} hash={hash:#x}: +0={:#x} +8={:#x}\n",
+                    u64_at(bucket),
+                    u64_at(bucket + 8)
+                ));
+            }
+            let mut walk = gregs[libc::REG_R12 as usize] as u64;
+            for step in 0..16 {
+                if !readable(walk) || walk == 0 {
+                    break;
+                }
+                write_fd2(&format!(
+                    "perun: chain[{step}] {walk:#x}: +0={:#x} +8={:#x} +10={:#x} +18={:#x} +20={:#x} +40={:#x}\n",
+                    u64_at(walk),
+                    u64_at(walk + 8),
+                    u64_at(walk + 0x10),
+                    u64_at(walk + 0x18),
+                    u64_at(walk + 0x20),
+                    u64_at(walk + 0x40),
+                ));
+                walk = u64_at(walk + 8);
+            }
+        }
         libc::_exit(128 + sig);
     }
 }
@@ -165,9 +255,11 @@ fn run_child(path: &Path, max_calls: usize) -> ! {
     registry.set_observer(move |call, registered, result| {
         let index = calls_for_observer.fetch_add(1, Ordering::SeqCst) + 1;
         let args = call.int_args4();
+        // SAFETY: `original_rsp` points at the call frame's return address slot.
+        let ret = unsafe { std::ptr::read_unaligned(call.original_rsp as *const u64) };
         write_fd2(&format!(
-            "host-call[{index}]: tid={:#x} {} rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x} registered={} result={:#x}\n",
-            call.tid, call.key, args[0], args[1], args[2], args[3], registered, result
+            "host-call[{index}]: tid={:#x} ret={:#x} {} rcx={:#018x} rdx={:#018x} r8={:#018x} r9={:#018x} registered={} result={:#x}\n",
+            call.tid, ret, call.key, args[0], args[1], args[2], args[3], registered, result
         ));
         if index >= max_calls {
             unsafe { libc::_exit(0) };
