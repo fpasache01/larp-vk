@@ -1,8 +1,8 @@
-# Uso rápido — GTX/RTX 4050 6GB (larp-dilih / GTA VI port)
+# Uso rápido — RTX 4050 6GB (larp-dilih / game port demo)
 
 ## Requisitos
 - Pop!_OS/Linux con driver NVIDIA funcionando.
-- Port instalado en `~/Games/ViceLauncher-ports/larp-dilih`.
+- Port instalado en `~/Games/YourPortFolder`.
 - Steam + Proton Experimental + SteamLinuxRuntime 4 instalados (rutas usadas por `play-plan.json`).
 - ICD NVIDIA presente (`/usr/share/vulkan/icd.d/nvidia_icd.json`).
 
@@ -14,7 +14,7 @@ python3 launch-nvidia.py
 ```
 
 El script:
-- carga el plan de `~/Games/ViceLauncher-ports/larp-dilih/play-plan.json`,
+- carga el plan de `~/Games/YourPortFolder/play-plan.json`,
 - fuerza GPU NVIDIA (PRIME offload + ICD NVIDIA),
 - aplica fixes de estabilidad/VRAM,
 - ejecuta `precompile --if-needed --progress` y luego lanza el juego.
@@ -29,7 +29,7 @@ El script:
 - RT/sombras desactivadas o al mínimo (`rt_* off`, `bvh_quality low`, sombras off)
 - `LARP_RT_POSITIONS_MB=64`, `LARP_SMALL_CARD_TRIM=1`, `LARP_HEAPS_BUDGET=1`, `LARP_HEAPS_FREE_RANGES=1`
 
-Ajustes del juego: `~/Games/ViceLauncher-ports/larp-dilih/app/data/7952987A/settings.ini`
+Ajustes del juego: `~/Games/YourPortFolder/app/data/7952987A/settings.ini`
 
 ## Monitoreo
 En otra terminal:
@@ -41,7 +41,7 @@ nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv -l 
 Objetivo: VRAM usada <= ~5.6 GB (evitar spill sobre 6 GB).
 
 ## Logs
-- Launcher/juego: `~/Games/ViceLauncher-ports/larp-dilih/compatdata/pfx/drive_c/users/steamuser/AppData/Local/dilih-stable/launcher/logs/`
+- Launcher/juego: `~/Games/YourPortFolder/compatdata/pfx/drive_c/users/steamuser/AppData/Local/game-port/launcher/logs/`
 - Salida del launcher: `/tmp/larp-launch.out` (si se lanzó con nohup)
 
 ## Si se congela / pantalla negra

@@ -11,13 +11,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-port = Path.home() / "Games/ViceLauncher-ports/larp-dilih"
+port = Path.home() / "Games/YourPortFolder"  # TODO: set port folder
 plan_file = port / "play-plan.json"
 if not plan_file.exists():
     sys.exit(f"Missing launch plan: {plan_file}")
 
 already = subprocess.run(
-    ["pgrep", "-f", r"game_scarlett_master[.]exe"], capture_output=True, text=True
+    ["pgrep", "-f", r"game_executable\\.exe"]  # TODO: set executable name, capture_output=True, text=True
 )
 if already.stdout.strip():
     sys.exit("the game is already running.")
@@ -30,7 +30,7 @@ env.update({
     "LARP_DATA_DIR": windows_port + "\\app\\data",
     "LARP_DLSS_PATH": windows_port + "\\app\\bin\\dlss",
     "LARP_FSR_PATH": windows_port + "\\app\\bin\\fsr",
-    "LARP_LOG_DIR": "C:\\users\\steamuser\\AppData\\Local\\dilih-stable\\launcher\\logs",
+    "LARP_LOG_DIR": "C:\\users\\steamuser\\AppData\\Local\\game-port\\launcher\\logs",
     "LARP_LUMASHARPEN": "0",
     "LARP_MFG_UNLOCKER": "0",
     # Controller workaround: Wine/SDL GameInput misses buttons on Xbox-360-mode pads.
@@ -78,16 +78,16 @@ if os.environ.get("LARP_SKIP_PRECOMPILE") == "1":
     print("Skipping shader precompilation; the game compiles shaders on demand.", flush=True)
 else:
     print("Preparing shaders and cached pipelines...", flush=True)
-    larp_arg = next((i for i, arg in enumerate(plan["argv"]) if arg.lower().endswith("larp-avx2.exe")), None)
+    larp_arg = next((i for i, arg in enumerate(plan["argv"]) if arg.lower().endswith("launcher.exe")), None)
     if larp_arg is None:
-        sys.exit("The launch plan has no larp-avx2.exe argument.")
+        sys.exit("The launch plan has no launcher.exe argument.")
     prepare = plan["argv"][: larp_arg + 1] + ["precompile", "--if-needed", "--progress"]
     prepared = subprocess.run(prepare, cwd=plan["cwd"], env=env)
     if prepared.returncode != 0:
         sys.exit(f"Shader preparation failed with exit code {prepared.returncode}.")
 
 print("Launching the game with the saved larp-dilih profile on the 780M...", flush=True)
-print(f"Logs: {port}/compatdata/pfx/drive_c/users/steamuser/AppData/Local/dilih-stable/launcher/logs", flush=True)
+print(f"Logs: {port}/compatdata/pfx/drive_c/users/steamuser/AppData/Local/game-port/launcher/logs", flush=True)
 
 process = subprocess.Popen(
     plan["argv"],
