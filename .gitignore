@@ -5,3 +5,7 @@
 *.lvkt
 *.log
 probe-logs/
+
+__pycache__/
+*.bak-*
+*.py.bak-*
