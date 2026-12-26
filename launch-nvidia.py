@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch the patched GTA VI / larp-dilih port on the NVIDIA RTX 4050.
+"""Launch the patched larp-dilih port (demo) on the NVIDIA RTX 4050.
 
 Same profile as the port's play-terminal.py, but selects the NVIDIA Vulkan ICD
 instead of the AMD Radeon 780M and stops hiding the NVIDIA GPU from Proton.
@@ -21,7 +21,7 @@ already = subprocess.run(
     ["pgrep", "-f", r"game_scarlett_master[.]exe"], capture_output=True, text=True
 )
 if already.stdout.strip():
-    sys.exit("GTA VI is already running.")
+    sys.exit("the game is already running.")
 
 plan = json.loads(plan_file.read_text())
 # Quick-win 4050 6GB profile: 1080p output / DLSS Ultra Performance / 30fps cap.
@@ -128,7 +128,7 @@ else:
     if prepared.returncode != 0:
         sys.exit(f"Shader preparation failed with exit code {prepared.returncode}.")
 
-print("Launching GTA VI on NVIDIA (4050 6GB: 1080p/30fps, DLSS UltraPerf, stream 1600MB, textures -2, vram 50%, RT min)...", flush=True)
+print("Launching the game on NVIDIA (4050 6GB: 1080p/30fps, DLSS UltraPerf, stream 1600MB, textures -2, vram 50%, RT min)...", flush=True)
 print(f"Logs: {port}/compatdata/pfx/drive_c/users/steamuser/AppData/Local/dilih-stable/launcher/logs", flush=True)
 
 process = subprocess.Popen(

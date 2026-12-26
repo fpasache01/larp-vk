@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch the patched GTA VI / larp-dilih port on the AMD Radeon 780M.
+"""Launch the patched larp-dilih port (demo) on the AMD Radeon 780M.
 
 Same profile as the port's play-terminal.py, selecting the AMD Radeon 780M
 (RADV) Vulkan ICD and hiding the NVIDIA GPU from Proton.
@@ -20,7 +20,7 @@ already = subprocess.run(
     ["pgrep", "-f", r"game_scarlett_master[.]exe"], capture_output=True, text=True
 )
 if already.stdout.strip():
-    sys.exit("GTA VI is already running.")
+    sys.exit("the game is already running.")
 
 plan = json.loads(plan_file.read_text())
 env = dict(plan["env"])
@@ -86,7 +86,7 @@ else:
     if prepared.returncode != 0:
         sys.exit(f"Shader preparation failed with exit code {prepared.returncode}.")
 
-print("Launching GTA VI with the saved larp-dilih profile on the 780M...", flush=True)
+print("Launching the game with the saved larp-dilih profile on the 780M...", flush=True)
 print(f"Logs: {port}/compatdata/pfx/drive_c/users/steamuser/AppData/Local/dilih-stable/launcher/logs", flush=True)
 
 process = subprocess.Popen(
