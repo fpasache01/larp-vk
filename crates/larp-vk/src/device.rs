@@ -1,5 +1,6 @@
 //! Headless Vulkan device ownership for the native Linux backend.
 
+use crate::alloc_trace::{self, Site};
 use crate::{DeviceInfo, enumerate_devices, select_device};
 use anyhow::{Context, Result, bail};
 use ash::vk;
@@ -453,11 +454,19 @@ impl Device {
             .queue_family_index(self.queue_family)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
         // SAFETY: valid create info on this device.
-        unsafe {
+        let pool = unsafe {
             self.device
                 .create_command_pool(&info, None)
-                .context("create command pool")
-        }
+                .context("create command pool")?
+        };
+        alloc_trace::record_alloc(Site::CommandPool, 0);
+        Ok(pool)
+    }
+
+    pub fn destroy_command_pool(&self, pool: vk::CommandPool) {
+        // SAFETY: pool belongs to this device and all command buffers from it are idle.
+        unsafe { self.device.destroy_command_pool(pool, None) };
+        alloc_trace::record_free(Site::CommandPool, 0);
     }
 
     pub fn allocate_one(&self, pool: vk::CommandPool) -> Result<vk::CommandBuffer> {
@@ -471,10 +480,12 @@ impl Device {
                 .allocate_command_buffers(&info)
                 .context("allocate command buffer")?
         };
-        buffers
+        let cmd = buffers
             .first()
             .copied()
-            .context("no command buffer returned")
+            .context("no command buffer returned")?;
+        alloc_trace::record_alloc(Site::CommandBuffer, 0);
+        Ok(cmd)
     }
 
     pub fn create_binary_semaphore(&self) -> Result<vk::Semaphore> {
