@@ -6,6 +6,8 @@ use ash::vk;
 use std::ffi::CStr;
 
 const MEMORY_BUDGET_EXT: &CStr = c"VK_EXT_memory_budget";
+const MEMORY_PRIORITY_EXT: &CStr = c"VK_EXT_memory_priority";
+const PAGEABLE_MEMORY_EXT: &CStr = c"VK_EXT_pageable_device_local_memory";
 const MESH_SHADER_EXT: &CStr = c"VK_EXT_mesh_shader";
 const FRAGMENT_BARYCENTRIC_EXT: &CStr = c"VK_KHR_fragment_shader_barycentric";
 const SHADER_IMAGE_INT64_ATOMICS_EXT: &CStr = c"VK_EXT_shader_image_atomic_int64";
@@ -130,6 +132,8 @@ pub struct Device {
     pub info: DeviceInfo,
     pub memory_properties: vk::PhysicalDeviceMemoryProperties,
     pub memory_budget_supported: bool,
+    pub memory_priority_supported: bool,
+    pub pageable_memory_supported: bool,
     pub shader_features: ShaderFeatures,
 }
 
@@ -176,6 +180,14 @@ impl Device {
         let memory_budget_supported = info.has_extension(MEMORY_BUDGET_EXT.to_str()?);
         if memory_budget_supported {
             device_exts.push(MEMORY_BUDGET_EXT.as_ptr());
+        }
+        let memory_priority_supported = info.has_extension(MEMORY_PRIORITY_EXT.to_str()?);
+        if memory_priority_supported {
+            device_exts.push(MEMORY_PRIORITY_EXT.as_ptr());
+        }
+        let pageable_memory_supported = info.has_extension(PAGEABLE_MEMORY_EXT.to_str()?);
+        if pageable_memory_supported {
+            device_exts.push(PAGEABLE_MEMORY_EXT.as_ptr());
         }
         let mesh_supported = info.has_extension(MESH_SHADER_EXT.to_str()?);
         if mesh_supported {
@@ -377,6 +389,8 @@ impl Device {
             info,
             memory_properties,
             memory_budget_supported,
+            memory_priority_supported,
+            pageable_memory_supported,
             shader_features,
         })
     }

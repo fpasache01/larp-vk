@@ -49,6 +49,13 @@ impl<'a> GpuAllocator<'a> {
         self.allocated_by_heap.iter().sum()
     }
 
+    pub fn deallocate(&mut self, allocation: &Allocation) {
+        let heap = allocation.heap_index as usize;
+        if let Some(v) = self.allocated_by_heap.get_mut(heap) {
+            *v = v.saturating_sub(allocation.size);
+        }
+    }
+
     pub fn choose_type(&self, type_bits: u32, class: MemoryClass) -> Result<u32> {
         let mut candidates = Vec::new();
         for i in 0..self.device.memory_properties.memory_type_count {
@@ -171,6 +178,7 @@ impl<'a> GpuBuffer<'a> {
                 .bind_buffer_memory(buffer, allocation.memory, 0)
         } {
             // SAFETY: buffer and allocation are live; buffer was not successfully bound.
+            allocator.deallocate(&allocation);
             unsafe {
                 device.device.destroy_buffer(buffer, None);
                 device.device.free_memory(allocation.memory, None);
@@ -242,6 +250,11 @@ impl<'a> GpuBuffer<'a> {
         }
     }
 
+    pub fn destroy_with(self, allocator: &mut GpuAllocator<'_>) {
+        allocator.deallocate(&self.allocation);
+        self.destroy();
+    }
+
     pub fn destroy(self) {
         // SAFETY: caller has finished all GPU use of the buffer.
         unsafe {
@@ -300,6 +313,7 @@ impl<'a> GpuImage<'a> {
         };
         // SAFETY: allocation satisfies the image's requirements.
         if let Err(e) = unsafe { device.device.bind_image_memory(image, allocation.memory, 0) } {
+            allocator.deallocate(&allocation);
             unsafe {
                 device.device.destroy_image(image, None);
                 device.device.free_memory(allocation.memory, None);
@@ -360,6 +374,11 @@ impl<'a> GpuImage<'a> {
                 .create_image_view(&info, None)
                 .context("create image view")
         }
+    }
+
+    pub fn destroy_with(self, allocator: &mut GpuAllocator<'_>) {
+        allocator.deallocate(&self.allocation);
+        self.destroy();
     }
 
     pub fn destroy(self) {
