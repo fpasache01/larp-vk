@@ -1,6 +1,7 @@
 //! Shader modules, pipeline layouts, push constants, and cached pipelines.
 
 use crate::Device;
+use crate::alloc_trace::{self, Site};
 use crate::descriptors::{BINDLESS_ROOT_PARAMETERS_BYTES, BindlessHeap};
 use anyhow::{Context, Result, anyhow};
 use ash::vk;
@@ -14,12 +15,21 @@ pub fn create_shader_module(device: &Device, spirv: &[u8]) -> Result<vk::ShaderM
         .with_context(|| format!("parse SPIR-V ({} bytes)", spirv.len()))?;
     let info = vk::ShaderModuleCreateInfo::default().code(&words);
     // SAFETY: `words` is a valid SPIR-V word slice for the duration of the call.
-    unsafe {
+    let module = unsafe {
         device
             .device
             .create_shader_module(&info, None)
-            .context("create shader module")
-    }
+            .context("create shader module")?
+    };
+    alloc_trace::record_alloc(Site::ShaderModule, spirv.len() as u64);
+    Ok(module)
+}
+
+/// Destroy a shader module previously created with [`create_shader_module`].
+pub fn destroy_shader_module(device: &Device, module: vk::ShaderModule) {
+    // SAFETY: module belongs to this device and is no longer used by pipelines.
+    unsafe { device.device.destroy_shader_module(module, None) };
+    alloc_trace::record_free(Site::ShaderModule, 0);
 }
 
 /// Owned `VkPipelineLayout` referencing descriptor-set layouts owned by the caller.
@@ -131,6 +141,7 @@ impl PipelineCache {
                 .create_pipeline_cache(&info, None)
                 .context("create pipeline cache")?
         };
+        alloc_trace::record_alloc(Site::Pipeline, 0);
         Ok(Self {
             handle,
             compute: HashMap::new(),
@@ -201,6 +212,7 @@ impl PipelineCache {
         .map_err(|(_, err)| anyhow!("create compute pipeline: {err:?}"))?;
         let pipeline = pipelines[0];
         self.compute.insert(key, pipeline);
+        alloc_trace::record_alloc(Site::Pipeline, 0);
         Ok((pipeline, false))
     }
 
@@ -224,6 +236,7 @@ impl PipelineCache {
         .map_err(|(_, err)| anyhow!("create graphics pipeline: {err:?}"))?;
         let pipeline = pipelines[0];
         self.graphics.insert(key, pipeline);
+        alloc_trace::record_alloc(Site::Pipeline, 0);
         Ok((pipeline, false))
     }
 
@@ -248,11 +261,14 @@ impl PipelineCache {
         unsafe {
             for pipeline in self.compute.into_values() {
                 device.device.destroy_pipeline(pipeline, None);
+                alloc_trace::record_free(Site::Pipeline, 0);
             }
             for pipeline in self.graphics.into_values() {
                 device.device.destroy_pipeline(pipeline, None);
+                alloc_trace::record_free(Site::Pipeline, 0);
             }
             device.device.destroy_pipeline_cache(self.handle, None);
+            alloc_trace::record_free(Site::Pipeline, 0);
         }
     }
 }

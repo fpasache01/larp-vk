@@ -1,5 +1,6 @@
 //! Native Vulkan backend foundations for a Linux compatibility layer.
 
+pub mod alloc_trace;
 pub mod barrier;
 pub mod descriptors;
 pub mod device;

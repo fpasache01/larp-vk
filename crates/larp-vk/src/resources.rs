@@ -1,6 +1,7 @@
 //! Buffers, images, image views, and a tracked Vulkan memory allocator.
 
 use crate::Device;
+use crate::alloc_trace::{self, Site};
 use crate::format::FormatInfo;
 use anyhow::{Context, Result, bail};
 use ash::vk;
@@ -54,6 +55,7 @@ impl<'a> GpuAllocator<'a> {
         if let Some(v) = self.allocated_by_heap.get_mut(heap) {
             *v = v.saturating_sub(allocation.size);
         }
+        alloc_trace::record_free(Site::DeviceMemory, allocation.size);
     }
 
     pub fn choose_type(&self, type_bits: u32, class: MemoryClass) -> Result<u32> {
@@ -125,6 +127,7 @@ impl<'a> GpuAllocator<'a> {
                 .with_context(|| format!("allocate {} bytes for {class:?}", requirements.size))?
         };
         self.allocated_by_heap[heap_index as usize] += requirements.size;
+        alloc_trace::record_alloc(Site::DeviceMemory, requirements.size);
         Ok(Allocation {
             memory,
             size: requirements.size,
@@ -185,6 +188,7 @@ impl<'a> GpuBuffer<'a> {
             }
             return Err(e).context("bind buffer memory");
         }
+        alloc_trace::record_alloc(Site::Buffer, size);
         Ok(Self {
             buffer,
             allocation,
@@ -261,6 +265,7 @@ impl<'a> GpuBuffer<'a> {
             self.device.device.destroy_buffer(self.buffer, None);
             self.device.device.free_memory(self.allocation.memory, None);
         }
+        alloc_trace::record_free(Site::Buffer, self.size);
     }
 }
 
@@ -320,6 +325,7 @@ impl<'a> GpuImage<'a> {
             }
             return Err(e).context("bind image memory");
         }
+        alloc_trace::record_alloc(Site::Image, allocation.size);
         Ok(Self {
             image,
             allocation,
@@ -387,6 +393,7 @@ impl<'a> GpuImage<'a> {
             self.device.device.destroy_image(self.image, None);
             self.device.device.free_memory(self.allocation.memory, None);
         }
+        alloc_trace::record_free(Site::Image, self.allocation.size);
     }
 }
 
